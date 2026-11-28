@@ -8272,7 +8272,12 @@ TextEditor::TextEditor(QWidget* Parent)
     QAction* FigureAction = BlockMenu->addAction(tr("Figure"));
     connect(FigureAction, &QAction::triggered, this, [this]() {
         _BlockKind = QStringLiteral("figure");
-        ToggleFigure();
+        // Bug 556: the menu is the entry point to the figures
+        // editor, not a toggle. InsertFigure() edits the figure
+        // the cursor is in, or creates a new one; ToggleFigure()
+        // would stop a figure the cursor is in (Bug 554) and the
+        // editor would never open.
+        InsertFigure();
     });
     QAction* SourceAction = BlockMenu->addAction(tr("Source code"));
     connect(SourceAction, &QAction::triggered, this, [this]() {
@@ -14291,8 +14296,13 @@ void TextEditor::OnBlocksButtonClicked()
     QTextDocument* Document = _TextEdit->document();
     QTextCursor Cursor = _TextEdit->textCursor();
     if (IsFigureBlock(Cursor.block())) {
-        // The cursor sits in a figure, so the press stops it.
-        ToggleFigure();
+        // Bug 557: reversing Bug 554 part (a) by Doug's direction —
+        // the button is the one-click edit path, so the press opens
+        // the figures editor for the figure the cursor is in.
+        // Stopping a figure remains available via Enter on the empty
+        // last artwork line (Bug 537), picking another block type
+        // from the menu, or clicking into a plain paragraph.
+        EditFigure();
         return;
     }
     if (IsSourceCodeBlock(Cursor.block())) {
@@ -16486,8 +16496,9 @@ void TextEditor::ToggleFigure()
         // Bug 554: inside a figure, stop it, mirroring
         // ToggleSourceCode()/StopSourceCode(). The figures
         // editor is reached from the Blocks menu -> Figure
-        // when the cursor is not in a figure, and from
-        // Edit figure... in the right-click menu.
+        // (Bug 556: the menu calls InsertFigure(), which edits
+        // the figure the cursor is in, or creates a new one)
+        // and from Edit figure... in the right-click menu.
         StopFigure();
     } else if (!TouchesSourceCode(Document, Cursor) &&
                !TouchesTable(Document, Cursor) &&
