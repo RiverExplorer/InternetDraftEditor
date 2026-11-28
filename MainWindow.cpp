@@ -9247,7 +9247,16 @@ bool MainWindow::SaveToFile(const QString& Path)
     // This warns and lets the user go back or save anyway; it
     // is not a Problems() gate. The button pattern follows the
     // empty-version warning (Bug 305).
-    QStringList LongLines = _Document.LongLiteralLines();
+    // Bug 505: the "used as an aid" comment goes in when the
+    // tool created or modified the content (the document is
+    // marked changed), or when the file already carries it (so
+    // an unchanged re-save keeps the marker). A file merely
+    // opened and saved unchanged, that never had the comment,
+    // gets none. Bug 547: the choice is made here, before the
+    // long-lines check, so the check reads the file lines of
+    // the exact text WriteXml is about to write.
+    bool AddAidComment = _Modified || _Document.HasAidComment;
+    QStringList LongLines = _Document.LongLiteralLines(AddAidComment);
     if (!LongLines.isEmpty()) {
         QString Warning = tr("These literal lines are longer than 69 "
                              "characters. xml2rfc never wraps source code "
@@ -9270,13 +9279,9 @@ bool MainWindow::SaveToFile(const QString& Path)
         }
     }
     QString Error;
-    // Bug 505: the "used as an aid" comment goes in when the
-    // tool created or modified the content (the document is
-    // marked changed), or when the file already carries it (so
-    // an unchanged re-save keeps the marker). A file merely
-    // opened and saved unchanged, that never had the comment,
-    // gets none.
-    bool AddAidComment = _Modified || _Document.HasAidComment;
+    // Bug 505: the choice above (AddAidComment) is the one
+    // WriteXml uses, so a file merely opened and saved unchanged,
+    // that never had the comment, gets none.
     if (!_Document.WriteXml(Path, Error, AddAidComment)) {
         QMessageBox::critical(this, tr("Save Draft"),
                               tr("Could not save %1:\n%2").arg(Path, Error));

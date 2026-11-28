@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rfc>
+<!-- TEST-546-02: a comment outside the <rfc> element - will be dropped -->
+<?test-pi TEST-546-03: a processing instruction outside the <rfc> element - will be dropped ?>
+<rfc xmlns:xi="http://www.w3.org/2001/XInclude" docName="draft-test-546" category="std" ipr="trust200902" submissionType="IETF">
+  <!-- TEST-546-06: stray text inside <rfc>, outside any element - will be dropped -->
+  stray text inside the rfc element, outside any element
+  <front>
+    <title>Test Draft for Bug 546
+      <!-- TEST-546-07: a <br/> with attributes inside a <title> -->
+      <br class="test"/>
+      <!-- TEST-546-08: a <br/> holding markup inside a <title> -->
+      <br><em>bold</em></br>
+      <!-- TEST-546-09: text inside a <br/> in a <title> (the text is dropped) -->
+      <br>inner text</br>
+      <!-- TEST-546-10: other markup inside a <title> -->
+      <em>Emphasized</em>
+    </title>
+    <author fullname="Doug Royer" initials="D." surname="Royer">
+      <!-- TEST-546-13: markup inside an author's <organization> -->
+      <organization>ACME <b>Corp</b></organization>
+      <address>
+        <!-- TEST-546-14: markup inside an <email> -->
+        <email>doug<em>@</em>example.com</email>
+      </address>
+    </author>
+    <date year="2026" month="November" day="28"/>
+    <abstract>
+      <t>A test draft for Bug 546 (Save Draft warning lists what will be dropped). Each numbered sample below is one type of content the editor cannot keep. Open this file in the editor, then File &gt; Save Draft: the warning should list each type by name. Click Go back to cancel the save so the file is not rewritten.</t>
+    </abstract>
+  </front>
+  <middle>
+    <section anchor="intro">
+      <!-- TEST-546-11: markup inside a section <name> -->
+      <name>Introduction <em>with markup</em></name>
+      <t>This is a test section.</t>
+    </section>
+  </middle>
+  <back>
+    <references anchor="refs">
+      <!-- TEST-546-12: markup inside a reference-list <name> -->
+      <name>References <em>List</em></name>
+      <reference anchor="RFC7991">
+        <front>
+          <title>The 'xml2rfc' Version 3 Vocabulary</title>
+          <author fullname="Paul Hoffman" initials="P." surname="Hoffman">
+            <organization>ICANN</organization>
+          </author>
+          <date year="2016" month="December"/>
+        </front>
+        <seriesInfo name="RFC" value="7991"/>
+      </reference>
+    </references>
+  </back>
+</rfc>

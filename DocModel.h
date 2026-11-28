@@ -910,10 +910,18 @@ public:
      * is not listed: it is markup, rendered as an image. Prose
      * is not listed: xml2rfc re-wraps it. This is a warning,
      * not a problem: it does not keep the draft from saving.
+     * Bug 547: the file line is read from a fresh parse of the
+     * exact text that will be written, not from the model's
+     * nodes, whose line numbers are fragment-relative or zero
+     * after the text pane rebuilds them. AddAidComment must be
+     * the same choice WriteXml will make, so the re-parsed
+     * lines match the written file line for line.
+     * @param AddAidComment True when the aid comment goes into the
+     *        written file, as WriteXml will decide it.
      * @return One description per over-long line, in document
      *         order; empty when no literal line is over-long.
      */
-    QStringList LongLiteralLines() const;
+    QStringList LongLiteralLines(bool AddAidComment) const;
 
     /**
      * @brief True when any part of the document holds preserved content.

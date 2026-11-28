@@ -282,6 +282,12 @@ static bool RunsHoldListNode(xmlNodePtr Node);
 static bool ItemParagraphsConvert(xmlNodePtr Node, bool ForTerm,
                                   int& ParagraphCount);
 
+// LongLiteralLines (Bug 547) serialises exactly as WriteXml does, so
+// it calls the write-defaults and serialisation helpers defined near
+// WriteXml, below.
+static void UpdateWriteDefaults(xmlNodePtr Rfc);
+static QString DocumentXmlText(xmlNodePtr Rfc, bool AddAidComment);
+
 /**
  * @brief Tests whether any descendant element, at any depth, is a list element.
  * @param Node The node to search.
@@ -3836,18 +3842,29 @@ static QString LiteralLineLocation(const QString& Path, const QString& Label)
  * created, not one read from the file), the number is labelled
  * block-relative instead. The start of the line's text is included
  * so the line can be found by content even when the file has moved on.
+ * Bug 547: the file line is reported only when TrustFileLine says the
+ * element's ->line is a file line. Nodes rebuilt from the text pane
+ * carry a fragment-relative line (a figure re-parsed from its
+ * serialised payload puts its artwork on line 2) or no line at all,
+ * so a "file line" read from them would be a wrong precise number.
+ * When the line is not trusted, the message falls back to the line's
+ * position within its block, which never claims a file line.
  * @param Element The <sourcecode> or <artwork> element holding the text.
  * @param Text The literal text to check.
  * @param Kind The block kind for the message, such as "sourcecode".
  * @param Location The display location for the message.
  * @param Found The descriptions, appended to.
+ * @param TrustFileLine True when Element->line is a file line and may be
+ *        reported as one; false forces the block-relative label.
  */
 static void CollectLongLiteralLines(xmlNodePtr Element, const QString& Text,
                                     const QString& Kind, const QString& Location,
-                                    QStringList& Found)
+                                    QStringList& Found, bool TrustFileLine)
 {
-    int ElementLine =
-        (Element != nullptr) ? static_cast<int>(Element->line) : 0;
+    int ElementLine = 0;
+    if (TrustFileLine && Element != nullptr) {
+        ElementLine = static_cast<int>(Element->line);
+    }
     const QStringList Lines = Text.split(QLatin1Char('\n'));
     for (int Index = 0; Index < Lines.size(); ++Index) {
         QString Line = Lines.at(Index);
@@ -3913,10 +3930,12 @@ static QString DirectTextContent(xmlNodePtr Node)
  * @param Path The section path so far, empty outside sections.
  * @param Label The fallback location when no section is known.
  * @param Found The descriptions, appended to.
+ * @param TrustFileLine True when a node's ->line is a file line and may be
+ *        reported as one; false forces the block-relative label.
  */
 static void CollectPreservedLiteralLines(xmlNodePtr Node, const QString& Path,
                                          const QString& Label,
-                                         QStringList& Found)
+                                         QStringList& Found, bool TrustFileLine)
 {
     if (!IsElementKind(Node)) {
         return;
@@ -3926,7 +3945,8 @@ static void CollectPreservedLiteralLines(xmlNodePtr Node, const QString& Path,
         if (!DocDocument::HasNodeAttribute(Node, "src")) {
             CollectLongLiteralLines(Node, DirectTextContent(Node),
                                     QStringLiteral("sourcecode"),
-                                    LiteralLineLocation(Path, Label), Found);
+                                    LiteralLineLocation(Path, Label), Found,
+                                    TrustFileLine);
         }
         return;
     }
@@ -3945,7 +3965,8 @@ static void CollectPreservedLiteralLines(xmlNodePtr Node, const QString& Path,
             (Type.isEmpty() || Type == QLatin1String("ascii-art"))) {
             CollectLongLiteralLines(Node, DirectTextContent(Node),
                                     QStringLiteral("artwork"),
-                                    LiteralLineLocation(Path, Label), Found);
+                                    LiteralLineLocation(Path, Label), Found,
+                                    TrustFileLine);
         }
         return;
     }
@@ -3959,7 +3980,8 @@ static void CollectPreservedLiteralLines(xmlNodePtr Node, const QString& Path,
     }
     for (xmlNodePtr Child = Node->children; Child != nullptr;
          Child = Child->next) {
-        CollectPreservedLiteralLines(Child, ChildPath, Label, Found);
+        CollectPreservedLiteralLines(Child, ChildPath, Label, Found,
+                                     TrustFileLine);
     }
 }
 
@@ -3974,9 +3996,11 @@ static void CollectPreservedLiteralLines(xmlNodePtr Node, const QString& Path,
  * @param Node The body node.
  * @param Location The display location for the message.
  * @param Found The descriptions, appended to.
+ * @param TrustFileLine True when a node's ->line is a file line and may be
+ *        reported as one; false forces the block-relative label.
  */
 static void CollectModeledLiteralLines(xmlNodePtr Node, const QString& Location,
-                                       QStringList& Found)
+                                       QStringList& Found, bool TrustFileLine)
 {
     if (!IsElementKind(Node)) {
         return;
@@ -3986,7 +4010,7 @@ static void CollectModeledLiteralLines(xmlNodePtr Node, const QString& Location,
         if (!DocDocument::HasNodeAttribute(Node, "src")) {
             CollectLongLiteralLines(Node, DocDocument::NodeText(Node),
                                     QStringLiteral("sourcecode"),
-                                    Location, Found);
+                                    Location, Found, TrustFileLine);
         }
         return;
     }
@@ -4042,7 +4066,7 @@ static void CollectModeledLiteralLines(xmlNodePtr Node, const QString& Location,
             Kind = QStringLiteral("artwork version %1").arg(Index + 1);
         }
         CollectLongLiteralLines(Artwork, DirectTextContent(Artwork), Kind, Location,
-                                Found);
+                                Found, TrustFileLine);
     }
 }
 
@@ -4055,10 +4079,12 @@ static void CollectModeledLiteralLines(xmlNodePtr Node, const QString& Location,
  * @param Sections The sections to search.
  * @param ParentPath The enclosing section path, empty at the top.
  * @param Found The descriptions, appended to.
+ * @param TrustFileLine True when a node's ->line is a file line and may be
+ *        reported as one; false forces the block-relative label.
  */
 static void CollectSectionLiteralLines(const QVector<xmlNodePtr>& Sections,
                                        const QString& ParentPath,
-                                       QStringList& Found)
+                                       QStringList& Found, bool TrustFileLine)
 {
     for (xmlNodePtr Section : Sections) {
         QString Title = DocDocument::SectionTitle(Section).trimmed();
@@ -4069,14 +4095,15 @@ static void CollectSectionLiteralLines(const QVector<xmlNodePtr>& Sections,
             ? Title : ParentPath + QStringLiteral(" > ") + Title;
         QString Location = LiteralLineLocation(Path, QString());
         for (xmlNodePtr Node : DocDocument::BodyNodes(Section)) {
-            CollectModeledLiteralLines(Node, Location, Found);
+            CollectModeledLiteralLines(Node, Location, Found, TrustFileLine);
         }
         for (const DocPreservedItem& Item :
              DocDocument::PreservedBodyNodes(Section)) {
-            CollectPreservedLiteralLines(Item.Node, Path, QString(), Found);
+            CollectPreservedLiteralLines(Item.Node, Path, QString(), Found,
+                                         TrustFileLine);
         }
         CollectSectionLiteralLines(DocDocument::ChildSectionNodes(Section),
-                                   Path, Found);
+                                   Path, Found, TrustFileLine);
     }
 }
 
@@ -4130,9 +4157,12 @@ static bool IsModeledFrontChild(xmlNodePtr Child, bool& SawTitle,
  * in the entry is walked as preserved content.
  * @param Entry The <reference> node, borrowed.
  * @param Found The descriptions, appended to.
+ * @param TrustFileLine True when a node's ->line is a file line and may be
+ *        reported as one; false forces the block-relative label.
  */
 static void CollectReferenceEntryLiteralLines(xmlNodePtr Entry,
-                                              QStringList& Found)
+                                              QStringList& Found,
+                                              bool TrustFileLine)
 {
     QString EntryAnchor = DocDocument::NodeAttribute(Entry, "anchor").trimmed();
     QString EntryLabel = EntryAnchor.isEmpty()
@@ -4151,7 +4181,8 @@ static void CollectReferenceEntryLiteralLines(xmlNodePtr Entry,
             if (Name == QLatin1String("title")) {
                 if (SawEntryTitle) {
                     CollectPreservedLiteralLines(Child, QString(),
-                                                 EntryLabel, Found);
+                                                 EntryLabel, Found,
+                                                 TrustFileLine);
                 } else {
                     SawEntryTitle = true;
                 }
@@ -4160,7 +4191,8 @@ static void CollectReferenceEntryLiteralLines(xmlNodePtr Entry,
             if (Name == QLatin1String("date")) {
                 if (SawEntryDate) {
                     CollectPreservedLiteralLines(Child, QString(),
-                                                 EntryLabel, Found);
+                                                 EntryLabel, Found,
+                                                 TrustFileLine);
                 } else {
                     SawEntryDate = true;
                 }
@@ -4171,7 +4203,7 @@ static void CollectReferenceEntryLiteralLines(xmlNodePtr Entry,
                 continue;
             }
             CollectPreservedLiteralLines(Child, QString(), EntryLabel,
-                                         Found);
+                                         Found, TrustFileLine);
         }
     }
     bool SawStream = false;
@@ -4189,7 +4221,7 @@ static void CollectReferenceEntryLiteralLines(xmlNodePtr Entry,
             continue;
         }
         CollectPreservedLiteralLines(Child, QString(), EntryLabel,
-                                     Found);
+                                     Found, TrustFileLine);
     }
 }
 
@@ -4202,9 +4234,12 @@ static void CollectReferenceEntryLiteralLines(xmlNodePtr Entry,
  * walked the same way: its entries are walked one by one.
  * @param Group The <references> node, borrowed.
  * @param Found The descriptions, appended to.
+ * @param TrustFileLine True when a node's ->line is a file line and may be
+ *        reported as one; false forces the block-relative label.
  */
 static void CollectReferenceGroupLiteralLines(xmlNodePtr Group,
-                                              QStringList& Found)
+                                              QStringList& Found,
+                                              bool TrustFileLine)
 {
     QString GroupName = DocDocument::SectionTitle(Group);
     QString GroupLabel = GroupName.trimmed().isEmpty()
@@ -4220,28 +4255,44 @@ static void CollectReferenceGroupLiteralLines(xmlNodePtr Group,
             continue;
         }
         if (DocDocument::NodeNameEquals(Child, "references")) {
-            CollectReferenceGroupLiteralLines(Child, Found);
+            CollectReferenceGroupLiteralLines(Child, Found, TrustFileLine);
             continue;
         }
         if (DocDocument::NodeNameEquals(Child, "referencegroup")) {
             for (xmlNodePtr Entry : DocDocument::ReferenceEntries(Child)) {
-                CollectReferenceEntryLiteralLines(Entry, Found);
+                CollectReferenceEntryLiteralLines(Entry, Found, TrustFileLine);
             }
             continue;
         }
-        CollectPreservedLiteralLines(Child, QString(), GroupLabel, Found);
+        CollectPreservedLiteralLines(Child, QString(), GroupLabel, Found,
+                                     TrustFileLine);
     }
     for (xmlNodePtr Entry : DocDocument::ReferenceEntries(Group)) {
-        CollectReferenceEntryLiteralLines(Entry, Found);
+        CollectReferenceEntryLiteralLines(Entry, Found, TrustFileLine);
     }
 }
 
-QStringList DocDocument::LongLiteralLines() const
+/**
+ * @brief Appends the over-long literal lines in one <rfc> tree.
+ *
+ * This is the walk LongLiteralLines runs, written to work on any
+ * <rfc> tree, not only the model's own: the front, middle, and
+ * back are found from the root passed in, and every helper it
+ * calls is a static tree walk. The model tree's nodes are rebuilt
+ * from the text pane, so their ->line is fragment-relative or
+ * zero and cannot supply a file line; LongLiteralLines therefore
+ * runs this walk on a fresh parse of the text that will be
+ * written, whose nodes carry the file's own line numbers.
+ * @param Rfc The <rfc> root element of the tree to walk.
+ * @param Found The descriptions, appended to.
+ * @param TrustFileLine True when a node's ->line is a file line and may be
+ *        reported as one; false forces the block-relative label.
+ */
+static void CollectLiteralLinesFromRoot(xmlNodePtr Rfc, QStringList& Found,
+                                        bool TrustFileLine)
 {
-    QStringList Found;
-    xmlNodePtr Rfc = RfcNode();
     if (Rfc == nullptr) {
-        return Found;
+        return;
     }
     // Document order: the <rfc> level, the front matter, the
     // abstract, the notes, the middle sections, the unmodeled
@@ -4268,9 +4319,10 @@ QStringList DocDocument::LongLiteralLines() const
             continue;
         }
         CollectPreservedLiteralLines(Child, QString(),
-                                     QStringLiteral("the document"), Found);
+                                     QStringLiteral("the document"), Found,
+                                     TrustFileLine);
     }
-    xmlNodePtr Front = FrontNode();
+    xmlNodePtr Front = DocDocument::ChildElement(Rfc, "front");
     if (Front != nullptr) {
         bool SawTitle = false;
         bool SawAbstract = false;
@@ -4284,66 +4336,124 @@ QStringList DocDocument::LongLiteralLines() const
             }
             CollectPreservedLiteralLines(Child, QString(),
                                          QStringLiteral("the front matter"),
-                                         Found);
+                                         Found, TrustFileLine);
         }
     }
-    xmlNodePtr Abstract = ChildElement(FrontNode(), "abstract");
+    xmlNodePtr Abstract = DocDocument::ChildElement(Front, "abstract");
     if (Abstract != nullptr) {
         QString AbstractLocation = QStringLiteral("the abstract");
-        for (xmlNodePtr Node : BodyNodes(Abstract)) {
-            CollectModeledLiteralLines(Node, AbstractLocation, Found);
+        for (xmlNodePtr Node : DocDocument::BodyNodes(Abstract)) {
+            CollectModeledLiteralLines(Node, AbstractLocation, Found,
+                                       TrustFileLine);
         }
-        for (const DocPreservedItem& Item : PreservedBodyNodes(Abstract)) {
+        for (const DocPreservedItem& Item :
+             DocDocument::PreservedBodyNodes(Abstract)) {
             CollectPreservedLiteralLines(Item.Node, QString(),
-                                         AbstractLocation, Found);
+                                         AbstractLocation, Found, TrustFileLine);
         }
     }
-    for (xmlNodePtr Note : NoteNodes()) {
+    for (xmlNodePtr Note : DocDocument::ChildElements(Front, "note")) {
         QString NoteName = DocDocument::SectionTitle(Note);
         QString Location = NoteName.trimmed().isEmpty()
             ? QStringLiteral("a note")
             : QStringLiteral("note \"%1\"").arg(NoteName.trimmed());
-        for (xmlNodePtr Node : BodyNodes(Note)) {
-            CollectModeledLiteralLines(Node, Location, Found);
+        for (xmlNodePtr Node : DocDocument::BodyNodes(Note)) {
+            CollectModeledLiteralLines(Node, Location, Found, TrustFileLine);
         }
-        for (const DocPreservedItem& Item : PreservedBodyNodes(Note)) {
-            CollectPreservedLiteralLines(Item.Node, QString(), Location, Found);
+        for (const DocPreservedItem& Item :
+             DocDocument::PreservedBodyNodes(Note)) {
+            CollectPreservedLiteralLines(Item.Node, QString(), Location, Found,
+                                         TrustFileLine);
         }
     }
-    CollectSectionLiteralLines(TopSectionNodes(), QString(), Found);
-    xmlNodePtr Middle = MiddleNode();
+    xmlNodePtr Middle = DocDocument::ChildElement(Rfc, "middle");
+    CollectSectionLiteralLines(
+        DocDocument::ChildElements(Middle, "section"), QString(), Found,
+        TrustFileLine);
     if (Middle != nullptr) {
         for (xmlNodePtr Child = Middle->children; Child != nullptr;
              Child = Child->next) {
             if (!IsElementKind(Child)) {
                 continue;
             }
-            if (NodeNameEquals(Child, "section")) {
+            if (DocDocument::NodeNameEquals(Child, "section")) {
                 continue;
             }
             CollectPreservedLiteralLines(Child, QString(),
                                          QStringLiteral("the middle matter"),
-                                         Found);
+                                         Found, TrustFileLine);
         }
     }
-    for (xmlNodePtr Group : ReferenceGroupNodes()) {
-        CollectReferenceGroupLiteralLines(Group, Found);
+    xmlNodePtr Back = DocDocument::ChildElement(Rfc, "back");
+    for (xmlNodePtr Group :
+         DocDocument::ChildElements(Back, "references")) {
+        CollectReferenceGroupLiteralLines(Group, Found, TrustFileLine);
     }
-    xmlNodePtr Back = BackNode();
     if (Back != nullptr) {
         for (xmlNodePtr Child = Back->children; Child != nullptr;
              Child = Child->next) {
             if (!IsElementKind(Child)) {
                 continue;
             }
-            if (NodeNameEquals(Child, "references")) {
+            if (DocDocument::NodeNameEquals(Child, "references")) {
                 continue;
             }
             CollectPreservedLiteralLines(Child, QString(),
                                          QStringLiteral("the back matter"),
-                                         Found);
+                                         Found, TrustFileLine);
         }
     }
+}
+
+QStringList DocDocument::LongLiteralLines(bool AddAidComment) const
+{
+    // Bug 547: the model's nodes are rebuilt from the text pane on
+    // every edit, so their ->line is fragment-relative (a figure
+    // re-parsed from its serialised payload puts its artwork on
+    // line 2) or zero (a sourcecode block built fresh), and a
+    // "file line" read from them is wrong — Doug's file reported
+    // line 2 for an artwork on line 810. The line numbers are
+    // therefore read from a fresh parse of the exact text that
+    // will be written, whose nodes carry the file's own lines:
+    // the text is serialised exactly as WriteXml writes it (the
+    // same helper, the same aid-comment choice, the same write
+    // defaults), so the re-parsed lines match the written file
+    // line for line, for sourcecode and artwork, preserved and
+    // modeled, at any section depth. The exact line is the block
+    // start plus the line's index within the block: the block's
+    // text is dumped inline (format 0), so its first line sits on
+    // the start-tag line and each newline advances one file line.
+    // When the re-parse cannot be made (it should not fail: the
+    // text is the editor's own serialisation), the walk falls
+    // back to the model tree with file lines untrusted, so the
+    // messages use the block-relative label and never present a
+    // wrong precise number as exact.
+    xmlNodePtr Rfc = RfcNode();
+    if (Rfc == nullptr) {
+        return QStringList();
+    }
+    UpdateWriteDefaults(Rfc);
+    QString Xml = DocumentXmlText(Rfc, AddAidComment);
+    if (!Xml.isEmpty()) {
+        xmlInitParser();
+        xmlResetLastError();
+        QByteArray XmlUtf8 = Utf8Bytes(Xml);
+        xmlDocPtr Parsed = xmlReadMemory(XmlUtf8.constData(), XmlUtf8.size(),
+                                         nullptr, nullptr,
+                                         XML_PARSE_NONET | XML_PARSE_NOERROR |
+                                         XML_PARSE_NOWARNING);
+        if (Parsed != nullptr) {
+            QStringList Found;
+            xmlNodePtr FreshRfc = xmlDocGetRootElement(Parsed);
+            if (FreshRfc != nullptr) {
+                CollectLiteralLinesFromRoot(FreshRfc, Found, true);
+            }
+            xmlFreeDoc(Parsed);
+            return Found;
+        }
+    }
+    QStringList Found;
+    CollectLiteralLinesFromRoot(Rfc, Found, false);
     return Found;
 }
 
@@ -5282,19 +5392,25 @@ static void UpdateWriteDefaults(xmlNodePtr Rfc)
                                   QString::number(Today.year()));
 }
 
-bool DocDocument::WriteXml(const QString& Path, QString& Error,
-                           bool AddAidComment) const
+/**
+ * @brief The exact XML text WriteXml writes for a document.
+ *
+ * This is the single serialisation WriteXml and LongLiteralLines
+ * share, so the two can never drift apart: the XML declaration,
+ * the optional "used as an aid" comment (Bug 505), the <rfc>
+ * element, and a trailing newline. The caller runs
+ * UpdateWriteDefaults first, as WriteXml does, so the defaults
+ * (the <date>, the <rfc> attributes) are already in force and the
+ * text matches the file that will be written line for line.
+ * @param Rfc The <rfc> root element.
+ * @param AddAidComment True when the aid comment goes in.
+ * @return The XML text, empty when the writer could not start.
+ */
+static QString DocumentXmlText(xmlNodePtr Rfc, bool AddAidComment)
 {
-    xmlNodePtr Rfc = RfcNode();
-    if (Rfc == nullptr) {
-        Error = QStringLiteral("There is no document to write.");
-        return false;
-    }
-    UpdateWriteDefaults(Rfc);
     xmlBufferPtr Buffer = xmlBufferCreate();
     if (Buffer == nullptr) {
-        Error = QStringLiteral("The XML writer could not be started.");
-        return false;
+        return QString();
     }
     AppendToBuffer(Buffer, QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
     // Bug 505: a comment naming this tool and its version, at
@@ -5312,6 +5428,23 @@ bool DocDocument::WriteXml(const QString& Path, QString& Error,
     AppendToBuffer(Buffer, QStringLiteral("\n"));
     QString Xml = BufferText(Buffer);
     xmlBufferFree(Buffer);
+    return Xml;
+}
+
+bool DocDocument::WriteXml(const QString& Path, QString& Error,
+                           bool AddAidComment) const
+{
+    xmlNodePtr Rfc = RfcNode();
+    if (Rfc == nullptr) {
+        Error = QStringLiteral("There is no document to write.");
+        return false;
+    }
+    UpdateWriteDefaults(Rfc);
+    QString Xml = DocumentXmlText(Rfc, AddAidComment);
+    if (Xml.isEmpty()) {
+        Error = QStringLiteral("The XML writer could not be started.");
+        return false;
+    }
     QFile File(Path);
     if (!File.open(QIODevice::WriteOnly | QIODevice::Text)) {
         Error = File.errorString();
