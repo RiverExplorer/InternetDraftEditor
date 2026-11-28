@@ -3686,16 +3686,20 @@ public:
      * @param ContainerName The element name: "annotation",
      *        "refcontent", or "name".
      * @param Document The document, for display names; may be null.
+     * @param Placeholder The greyed-out hint shown in the edit
+     *        when it is empty.
      */
     DocInlineDialog(QWidget* Parent, const QString& Title,
                     xmlNodePtr Element, const QString& ContainerName,
-                    const DocDocument* Document)
+                    const DocDocument* Document,
+                    const QString& Placeholder)
         : QDialog(Parent), _ContainerName(ContainerName)
     {
         setWindowTitle(Title);
         resize(480, 300);
 
         _Edit = new QTextEdit(this);
+        _Edit->setPlaceholderText(Placeholder);
         _Edit->installEventFilter(this);
         // The document belongs to the edit, so it outlives every
         // use the edit makes of it and goes away with the edit.
@@ -13252,12 +13256,14 @@ bool TextEditor::PickXrefForm(QWidget* Parent, const QString& Anchor,
 bool TextEditor::EditInlineElement(QWidget* Parent, const QString& Title,
                                    xmlNodePtr Element,
                                    const QString& ContainerName,
-                                   const DocDocument* Document)
+                                   const DocDocument* Document,
+                                   const QString& Placeholder)
 {
     if (Element == nullptr) {
         return false;
     }
-    DocInlineDialog Dialog(Parent, Title, Element, ContainerName, Document);
+    DocInlineDialog Dialog(Parent, Title, Element, ContainerName, Document,
+                           Placeholder);
     if (Dialog.exec() != QDialog::Accepted) {
         return false;
     }

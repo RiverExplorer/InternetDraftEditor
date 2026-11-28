@@ -13,12 +13,14 @@
  * that tree; the only exceptions are functions whose docs say
  * "caller owns". The tree holds the file's content, including the
  * parts the editor does not model yet, so loading a file and saving
- * it again keeps them in place. Only a document type declaration,
- * markup other than a line break inside a title, markup inside a
- * section or reference-list name, an organization, or an email, and
- * stray text outside elements at the <rfc> level cannot be kept;
- * ReadXml notes those in HadSkippedContent and SkippedDetails so the
- * user is warned before saving would drop them.
+ * it again keeps them in place. Only markup other than a line
+ * break inside a title, markup inside an organization or an
+ * email, and stray text outside elements at the <rfc> level
+ * cannot be kept; ReadXml notes those in HadSkippedContent and
+ * SkippedDetails so the user is warned before saving would drop
+ * them. A document type declaration, comments, and processing
+ * instructions outside <rfc> are kept (Bug 559), as is markup
+ * inside a section or reference-list <name> (Bug 560).
  *
  * WriteXml writes RFCXML version 3, valid against the v3.rng schema
  * from the xml2rfc 3.35.0 distribution, with a custom recursive
@@ -59,6 +61,25 @@ struct DocPreservedItem
 {
     int AfterNodes = 0;        /**< Editable body nodes before this item. */
     xmlNodePtr Node = nullptr; /**< Borrowed, unless stated otherwise. */
+};
+
+/**
+ * @brief One comment or processing instruction the document holds.
+ *
+ * Bugs 564/566: the File > Comments and Processing Instructions dialog lists
+ * these, so the author can see, edit, add, and remove them. Node and Parent
+ * are borrowed into the document tree; the dialog re-enumerates after every
+ * change and never holds them across a save or a body rebuild.
+ */
+struct DocCommentItem
+{
+    xmlNodePtr Node = nullptr; /**< The comment or PI node, borrowed. */
+    xmlNodePtr Parent = nullptr; /**< Its parent element, borrowed (nullptr at document level). */
+    bool IsProcessingInstruction = false; /**< True for a PI, false for a comment. */
+    int Line = 0;                /**< File line at load, 0 when unknown. */
+    QString ContainerLabel;      /**< Where it sits, e.g. "<middle>" or section "Wire Protocol". */
+    QString Target;              /**< PI target; empty for a comment. */
+    QString Text;                /**< Comment text, or PI data. */
 };
 
 /**
@@ -328,6 +349,34 @@ public:
     QVector<xmlNodePtr> BackSectionNodes() const;
 
     /**
+     * @brief The <boilerplate> element under <front>, borrowed.
+     * @return The boilerplate, or nullptr when there is none (Bug 565).
+     */
+    xmlNodePtr BoilerplateNode() const;
+
+    /**
+     * @brief The <section> children of <boilerplate>, borrowed, file order.
+     *        Empty when there is no boilerplate (Bug 565).
+     * @return The boilerplate sections.
+     */
+    QVector<xmlNodePtr> BoilerplateSectionNodes() const;
+
+    /**
+     * @brief Creates the <boilerplate> element under <front>,
+     *        with one section named Boilerplate, when there
+     *        is none. The existing one is returned unchanged.
+     * @return The boilerplate, borrowed, or nullptr when
+     *         there is no <front> (Bug 565).
+     */
+    xmlNodePtr AddBoilerplate();
+
+    /**
+     * @brief Removes the <boilerplate> element, when there
+     *        is one, with its sections (Bug 565).
+     */
+    void RemoveBoilerplate();
+
+    /**
      * @brief The appendix letter for a zero-based appendix index:
      *        0 is A, 25 is Z, 26 is AA, and so on.
      * @param Index The zero-based appendix index.
@@ -336,13 +385,15 @@ public:
     static QString AppendixLetter(int Index);
 
     /**
-     * @brief Finds a section by its dotted path ("0", "1.2", or a
-     *        back path "back:0", "back:0.1").
+     * @brief Finds a section by its dotted path ("0", "1.2", a
+     *        back path "back:0", "back:0.1", or a boilerplate path
+     *        "boilerplate:0", "boilerplate:0.1").
      *
      * The path indexes into the top sections, then into child
      * sections, the same scheme the outline already uses. A path
      * starting with "back:" indexes into the appendix sections
-     * instead.
+     * instead, and one starting with "boilerplate:" into the
+     * boilerplate sections (Bug 565).
      * @param Path The dotted path.
      * @return The section, borrowed, or nullptr when missing.
      */
@@ -925,9 +976,38 @@ public:
 
     /**
      * @brief True when any part of the document holds preserved content.
+     *
+     * Derived from PreservedContentDescriptions, so the two can
+     * never disagree.
      * @return True when preserved content exists anywhere.
      */
     bool HasPreservedContent() const;
+
+    /**
+     * @brief The preserved content in the document, one description per item.
+     *
+     * This is the single walk behind HasPreservedContent, so the two
+     * can never disagree. Each description names the actual content
+     * and where it sits, such as "Line 312: comment in <middle>".
+     * Bug 561: the Open dialog shows these instead of generic examples.
+     * @return The descriptions, in document order; empty when there
+     *         is no preserved content.
+     */
+    QStringList PreservedContentDescriptions() const;
+
+    /**
+     * @brief The comments and processing instructions in the document.
+     *
+     * Bugs 564/566: the File > Comments and Processing Instructions dialog
+     * lists these, in document order. It covers the same containers the
+     * preserved-content walk visits, plus document-level items except the
+     * "used as an aid" comment (Bug 505). A comment directly in a section,
+     * abstract, or note body is not listed: it is already editable in the
+     * text pane. Comments and PIs nested inside a block element are not
+     * listed either: the walk never flags them individually.
+     * @return The items, in document order; empty when there are none.
+     */
+    QVector<DocCommentItem> CommentItems() const;
 
     /**
      * @brief Writes the document as RFCXML version 3.
@@ -952,10 +1032,9 @@ public:
      *
      * The modeled subset is carried over as tree nodes, and
      * everything else stays in the tree in its original
-     * position, so saving writes it back. Only a document type
-     * declaration, markup other than a line break inside a
-     * title, markup inside a section or reference-list name, an
-     * organization, or an email, and stray text outside elements
+     * position, so saving writes it back. Only markup other
+     * than a line break inside a title, markup inside an
+     * organization or an email, and stray text outside elements
      * at the <rfc> level cannot be kept; those set
      * HadSkippedContent and are named in SkippedDetails.
      * @param Path The file to read.
@@ -1166,12 +1245,11 @@ public:
     /**
      * @brief True when ReadXml found content that cannot be kept.
      *
-     * Only a document type declaration, markup other than a line
-     * break inside a title, markup inside a section or
-     * reference-list name, an organization, or an email, and
-     * stray text outside elements at the <rfc> level set this.
-     * Saving such a document drops that content; preserved
-     * content is not affected. SkippedDetails names each item.
+     * Only markup other than a line break inside a title, markup
+     * inside an organization or an email, and stray text outside
+     * elements at the <rfc> level set this. Saving such a
+     * document drops that content; preserved content is not
+     * affected. SkippedDetails names each item.
      */
     bool HadSkippedContent = false;
 

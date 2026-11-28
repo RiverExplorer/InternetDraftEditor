@@ -286,7 +286,7 @@ static bool ItemParagraphsConvert(xmlNodePtr Node, bool ForTerm,
 // it calls the write-defaults and serialisation helpers defined near
 // WriteXml, below.
 static void UpdateWriteDefaults(xmlNodePtr Rfc);
-static QString DocumentXmlText(xmlNodePtr Rfc, bool AddAidComment);
+static QString DocumentXmlText(xmlDocPtr Document, bool AddAidComment);
 
 /**
  * @brief Tests whether any descendant element, at any depth, is a list element.
@@ -2332,6 +2332,56 @@ QVector<xmlNodePtr> DocDocument::BackSectionNodes() const
     return ChildSectionNodes(BackNode());
 }
 
+xmlNodePtr DocDocument::BoilerplateNode() const
+{
+    return ChildElement(FrontNode(), "boilerplate");
+}
+
+QVector<xmlNodePtr> DocDocument::BoilerplateSectionNodes() const
+{
+    return ChildSectionNodes(BoilerplateNode());
+}
+
+xmlNodePtr DocDocument::AddBoilerplate()
+{
+    xmlNodePtr Existing = BoilerplateNode();
+    if (Existing != nullptr) {
+        return Existing;
+    }
+    xmlNodePtr Front = FrontNode();
+    if (Front == nullptr) {
+        return nullptr;
+    }
+    // Bug 565: the schema requires at least one section,
+    // so the element is created with one, named Boilerplate.
+    xmlNodePtr Boilerplate = xmlNewNode(nullptr,
+        reinterpret_cast<const xmlChar*>("boilerplate"));
+    if (Boilerplate == nullptr) {
+        return nullptr;
+    }
+    xmlNodePtr Section = NewSectionNode(QStringLiteral("Boilerplate"));
+    if (Section == nullptr) {
+        xmlFreeNode(Boilerplate);
+        return nullptr;
+    }
+    xmlAddChild(Boilerplate, Section);
+    // <boilerplate> comes after every <note> and before
+    // <toc>, so it goes in front of a <toc> when one is
+    // present and at the end of <front> otherwise.
+    xmlNodePtr Toc = ChildElement(Front, "toc");
+    if (Toc != nullptr) {
+        xmlAddPrevSibling(Toc, Boilerplate);
+    } else {
+        xmlAddChild(Front, Boilerplate);
+    }
+    return Boilerplate;
+}
+
+void DocDocument::RemoveBoilerplate()
+{
+    UnlinkAndFreeNode(BoilerplateNode());
+}
+
 QString DocDocument::AppendixLetter(int Index)
 {
     if (Index < 0) {
@@ -2357,6 +2407,9 @@ xmlNodePtr DocDocument::FindSectionNode(const QString& Path) const
     if (Work.startsWith(QStringLiteral("back:"))) {
         Work = Work.mid(QStringLiteral("back:").size());
         Level = BackSectionNodes();
+    } else if (Work.startsWith(QStringLiteral("boilerplate:"))) {
+        Work = Work.mid(QStringLiteral("boilerplate:").size());
+        Level = BoilerplateSectionNodes();
     } else {
         Level = TopSectionNodes();
     }
@@ -3287,185 +3340,19 @@ void DocDocument::SetAuthorPostalLines(xmlNodePtr Author,
     PruneEmptyAuthorAddress(Author);
 }
 
-// The address and postal preserved-content checks call each other
-// through AuthorHasPreservedContent, which is defined first.
-static bool AddressHasPreservedContent(xmlNodePtr Address);
-static bool PostalHasPreservedContent(xmlNodePtr Postal);
+// Bug 561: the preserved-content descriptions are defined with the
+// other preserved-content helpers, below. The boolean for an author
+// is derived from its descriptions, so the two can never disagree.
+static void AppendAuthorPreservedDescriptions(xmlNodePtr Author,
+                                              QStringList& Descriptions);
 
 bool DocDocument::AuthorHasPreservedContent(xmlNodePtr Author)
 {
-    if (Author == nullptr) {
-        return false;
-    }
-    if (Author->nsDef != nullptr) {
-        return true;
-    }
-    for (xmlAttrPtr Attribute = Author->properties; Attribute != nullptr;
-         Attribute = Attribute->next) {
-        QString Name = TextFromXmlChars(Attribute->name);
-        if (Name == QLatin1String("fullname") ||
-            Name == QLatin1String("initials") ||
-            Name == QLatin1String("surname")) {
-            continue;
-        }
-        if (Name == QLatin1String("role")) {
-            QString Role = NodeAttribute(Author, "role");
-            if (Role == QLatin1String("editor")) {
-                continue;
-            }
-        }
-        return true;
-    }
-    bool SawOrganization = false;
-    bool SawAddress = false;
-    for (xmlNodePtr Child = Author->children; Child != nullptr;
-         Child = Child->next) {
-        if (IsElementKind(Child)) {
-            QString Name = TextFromXmlChars(Child->name);
-            if (Name == QLatin1String("organization") && !SawOrganization) {
-                SawOrganization = true;
-                if (Child->properties != nullptr || Child->nsDef != nullptr) {
-                    return true;
-                }
-                continue;
-            }
-            if (Name == QLatin1String("address") && !SawAddress) {
-                SawAddress = true;
-                if (Child->properties != nullptr || Child->nsDef != nullptr) {
-                    return true;
-                }
-                if (AddressHasPreservedContent(Child)) {
-                    return true;
-                }
-                continue;
-            }
-            return true;
-        }
-        if (IsCommentKind(Child) || IsPiKind(Child) || IsEntityRefKind(Child)) {
-            return true;
-        }
-        if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-            !IsWhitespaceText(Child)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief True when an <address> holds anything the author form does not edit.
- * @param Address The <address> element.
- * @return True when preserved content exists in the address.
- */
-static bool AddressHasPreservedContent(xmlNodePtr Address)
-{
-    if (Address == nullptr) {
-        return false;
-    }
-    bool SawPostal = false;
-    bool SawPhone = false;
-    bool SawEmail = false;
-    bool SawUri = false;
-    for (xmlNodePtr Child = Address->children; Child != nullptr;
-         Child = Child->next) {
-        if (IsElementKind(Child)) {
-            QString Name = TextFromXmlChars(Child->name);
-            if (Name == QLatin1String("postal") && !SawPostal) {
-                SawPostal = true;
-                if (PostalHasPreservedContent(Child)) {
-                    return true;
-                }
-                continue;
-            }
-            if (Name == QLatin1String("phone") && !SawPhone) {
-                SawPhone = true;
-                continue;
-            }
-            if (Name == QLatin1String("email") && !SawEmail) {
-                SawEmail = true;
-                continue;
-            }
-            if (Name == QLatin1String("uri") && !SawUri) {
-                SawUri = true;
-                continue;
-            }
-            return true;
-        }
-        if (IsCommentKind(Child) || IsPiKind(Child) || IsEntityRefKind(Child)) {
-            return true;
-        }
-        if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-            !DocDocument::IsWhitespaceText(Child)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief True when a <postal> holds anything the author form does not edit.
- * @param Postal The <postal> element.
- * @return True when preserved content exists in the postal address.
- */
-static bool PostalHasPreservedContent(xmlNodePtr Postal)
-{
-    if (Postal == nullptr) {
-        return false;
-    }
-    if (Postal->properties != nullptr || Postal->nsDef != nullptr) {
-        return true;
-    }
-    // A postal element is either structured parts or free-form
-    // lines, never both: the first kind seen wins, and the other
-    // kind stays preserved.
-    bool UsesLines = false;
-    bool SawKind = false;
-    QSet<QString> SawParts;
-    for (xmlNodePtr Child = Postal->children; Child != nullptr;
-         Child = Child->next) {
-        if (IsElementKind(Child)) {
-            QString Name = TextFromXmlChars(Child->name);
-            if (Name == QLatin1String("postalLine")) {
-                if (!SawKind) {
-                    UsesLines = true;
-                    SawKind = true;
-                }
-                if (!UsesLines) {
-                    return true;
-                }
-                if (Child->properties != nullptr || Child->nsDef != nullptr) {
-                    return true;
-                }
-                continue;
-            }
-            if (IsPostalPartName(Name)) {
-                if (!SawKind) {
-                    UsesLines = false;
-                    SawKind = true;
-                }
-                if (UsesLines) {
-                    return true;
-                }
-                if (SawParts.contains(Name)) {
-                    return true;
-                }
-                SawParts.insert(Name);
-                if (Child->properties != nullptr || Child->nsDef != nullptr) {
-                    return true;
-                }
-                continue;
-            }
-            return true;
-        }
-        if (IsCommentKind(Child) || IsPiKind(Child) || IsEntityRefKind(Child)) {
-            return true;
-        }
-        if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-            !DocDocument::IsWhitespaceText(Child)) {
-            return true;
-        }
-    }
-    return false;
+    // Bug 561: the boolean is derived from the descriptive walk,
+    // so the two can never disagree.
+    QStringList Descriptions;
+    AppendAuthorPreservedDescriptions(Author, Descriptions);
+    return !Descriptions.isEmpty();
 }
 
 /**
@@ -4111,7 +3998,8 @@ static void CollectSectionLiteralLines(const QVector<xmlNodePtr>& Sections,
  * @brief True when a child of a parent is a modeled front child.
  *
  * The modeled set is title, seriesInfo, author, date, area,
- * workgroup, keyword, abstract, and note. Only the first title
+ * workgroup, keyword, abstract, note, and boilerplate (Bug 565).
+ * Only the first title
  * and the first abstract count as modeled; later ones are
  * preserved, as the old reader kept only the first.
  * @param Child The child node.
@@ -4146,7 +4034,8 @@ static bool IsModeledFrontChild(xmlNodePtr Child, bool& SawTitle,
         Name == QLatin1String("area") ||
         Name == QLatin1String("workgroup") ||
         Name == QLatin1String("keyword") ||
-        Name == QLatin1String("note");
+        Name == QLatin1String("note") ||
+        Name == QLatin1String("boilerplate");
 }
 
 /**
@@ -4332,6 +4221,14 @@ static void CollectLiteralLinesFromRoot(xmlNodePtr Rfc, QStringList& Found,
                 continue;
             }
             if (IsModeledFrontChild(Child, SawTitle, SawAbstract)) {
+                // A boilerplate is modeled content (Bug 565): its sections'
+                // literal lines are checked like middle sections, not as
+                // preserved front matter.
+                if (DocDocument::NodeNameEquals(Child, "boilerplate")) {
+                    CollectSectionLiteralLines(
+                        DocDocument::ChildSectionNodes(Child), QString(), Found,
+                        TrustFileLine);
+                }
                 continue;
             }
             CollectPreservedLiteralLines(Child, QString(),
@@ -4433,7 +4330,7 @@ QStringList DocDocument::LongLiteralLines(bool AddAidComment) const
         return QStringList();
     }
     UpdateWriteDefaults(Rfc);
-    QString Xml = DocumentXmlText(Rfc, AddAidComment);
+    QString Xml = DocumentXmlText(_Document, AddAidComment);
     if (!Xml.isEmpty()) {
         xmlInitParser();
         xmlResetLastError();
@@ -4458,16 +4355,17 @@ QStringList DocDocument::LongLiteralLines(bool AddAidComment) const
 }
 
 /**
- * @brief True when a node carries an attribute outside a modeled set.
+ * @brief The extra attributes on a node, outside a modeled set.
  * @param Node The element.
  * @param Modeled The modeled attribute names.
- * @return True when an extra attribute exists.
+ * @return The names of the attributes outside the set, in order.
  */
-static bool NodeHasExtraAttribute(xmlNodePtr Node,
-                                  const QVector<const char*>& Modeled)
+static QStringList ExtraAttributeNames(xmlNodePtr Node,
+                                       const QVector<const char*>& Modeled)
 {
+    QStringList Names;
     if (Node == nullptr) {
-        return false;
+        return Names;
     }
     for (xmlAttrPtr Attribute = Node->properties; Attribute != nullptr;
          Attribute = Attribute->next) {
@@ -4480,83 +4378,584 @@ static bool NodeHasExtraAttribute(xmlNodePtr Node,
             }
         }
         if (!Known) {
-            return true;
+            Names.append(Name);
         }
     }
-    return false;
+    return Names;
 }
 
 /**
- * @brief True when a section or any child section holds preserved content.
+ * @brief A preserved-content description, with its file line when known.
+ *
+ * The document is freshly loaded when the Open dialog shows these,
+ * so a node's line is its file line (unlike after a re-sync, where
+ * it is a fragment line -- see Bug 547).
+ * @param Node The node the description is about, or nullptr.
+ * @param Detail The description, such as "attribute consensus on <rfc>".
+ * @return "Line N: <Detail>" when the line is known, else the detail.
+ */
+static QString PreservedDescription(xmlNodePtr Node, const QString& Detail)
+{
+    if (Node != nullptr && Node->line > 0) {
+        return QStringLiteral("Line %1: %2")
+            .arg(static_cast<int>(Node->line)).arg(Detail);
+    }
+    return Detail;
+}
+
+/**
+ * @brief A short readable snippet of text for a description.
+ *
+ * Whitespace runs collapse to single spaces and the result is
+ * capped at 60 characters (the Bug 547 display cap), so a long
+ * comment or stray text stays one readable line.
+ * @param Text The text.
+ * @return The trimmed, collapsed, capped text.
+ */
+static QString ShortSnippet(const QString& Text)
+{
+    QString Clean = Text.trimmed();
+    Clean.replace(QRegularExpression(QStringLiteral("\\s+")),
+                  QStringLiteral(" "));
+    if (Clean.size() > 60) {
+        Clean = Clean.left(60) + QStringLiteral("...");
+    }
+    return Clean;
+}
+
+/**
+ * @brief A readable label for a section, for a description.
  * @param Section The section element.
- * @return True when preserved content exists here or below.
+ * @return Such as section "Introduction", or section (anchor "intro").
  */
-static bool SectionHasPreservedContent(xmlNodePtr Section)
+static QString SectionLabel(xmlNodePtr Section)
 {
-    if (Section == nullptr) {
-        return false;
+    QString Title = DocDocument::SectionTitle(Section).trimmed();
+    if (!Title.isEmpty()) {
+        return QStringLiteral("section \"%1\"").arg(Title);
     }
-    if (Section->properties != nullptr || Section->nsDef != nullptr) {
-        return true;
+    QString Anchor = DocDocument::NodeAttribute(Section, "anchor").trimmed();
+    if (!Anchor.isEmpty()) {
+        return QStringLiteral("section (anchor \"%1\")").arg(Anchor);
     }
-    if (!DocDocument::PreservedBodyNodes(Section).isEmpty()) {
-        return true;
-    }
-    for (xmlNodePtr Child : DocDocument::ChildSectionNodes(Section)) {
-        if (SectionHasPreservedContent(Child)) {
-            return true;
-        }
-    }
-    return false;
+    return QStringLiteral("section");
 }
 
 /**
- * @brief True when a note holds preserved content.
- * @param Note The note element.
- * @return True when preserved attributes or blocks exist.
+ * @brief A readable label for an author, for a description.
+ * @param Author The author element.
+ * @return Such as <author> "Doug Royer", or <author>.
  */
-static bool NoteHasPreservedContent(xmlNodePtr Note)
+static QString AuthorLabel(xmlNodePtr Author)
 {
-    if (Note == nullptr) {
-        return false;
+    QString Name = DocDocument::NodeAttribute(Author, "fullname").trimmed();
+    if (!Name.isEmpty()) {
+        return QStringLiteral("<author> \"%1\"").arg(Name);
     }
-    for (xmlAttrPtr Attribute = Note->properties; Attribute != nullptr;
+    return QStringLiteral("<author>");
+}
+
+/**
+ * @brief A readable label for a reference entry, for a description.
+ * @param Entry The reference element.
+ * @return Such as reference "RFC2119", or reference.
+ */
+static QString ReferenceLabel(xmlNodePtr Entry)
+{
+    QString Anchor = DocDocument::NodeAttribute(Entry, "anchor").trimmed();
+    if (!Anchor.isEmpty()) {
+        return QStringLiteral("reference \"%1\"").arg(Anchor);
+    }
+    return QStringLiteral("reference");
+}
+
+/**
+ * @brief A readable label for a reference list, for a description.
+ * @param Group The references element.
+ * @return Such as reference list "Normative References".
+ */
+static QString ReferenceGroupLabel(xmlNodePtr Group)
+{
+    QString Name = DocDocument::SectionTitle(Group).trimmed();
+    if (!Name.isEmpty()) {
+        return QStringLiteral("reference list \"%1\"").arg(Name);
+    }
+    QString Anchor = DocDocument::NodeAttribute(Group, "anchor").trimmed();
+    if (!Anchor.isEmpty()) {
+        return QStringLiteral("reference list (anchor \"%1\")").arg(Anchor);
+    }
+    return QStringLiteral("reference list");
+}
+
+/**
+ * @brief A readable label for a note, for a description.
+ * @param Note The note element.
+ * @return Such as note "Created With", or <note>.
+ */
+static QString NoteLabel(xmlNodePtr Note)
+{
+    QString Name = DocDocument::SectionTitle(Note).trimmed();
+    if (!Name.isEmpty()) {
+        return QStringLiteral("note \"%1\"").arg(Name);
+    }
+    return QStringLiteral("<note>");
+}
+
+/**
+ * @brief A readable label for a displayreference, for a description.
+ * @param Node The displayreference element.
+ * @return Such as <displayreference> for "RFC2119".
+ */
+static QString DisplayReferenceLabel(xmlNodePtr Node)
+{
+    QString Target = DocDocument::NodeAttribute(Node, "target").trimmed();
+    if (!Target.isEmpty()) {
+        return QStringLiteral("<displayreference> for \"%1\"").arg(Target);
+    }
+    return QStringLiteral("<displayreference>");
+}
+
+/**
+ * @brief A readable label for a node, for a description.
+ * @param Node The node.
+ * @return Such as <rfc>, section "Introduction", or reference "RFC2119".
+ */
+static QString LabelFor(xmlNodePtr Node)
+{
+    if (Node == nullptr) {
+        return QString();
+    }
+    QString Name = TextFromXmlChars(Node->name);
+    if (Name == QLatin1String("section")) {
+        return SectionLabel(Node);
+    }
+    if (Name == QLatin1String("author")) {
+        return AuthorLabel(Node);
+    }
+    if (Name == QLatin1String("reference")) {
+        return ReferenceLabel(Node);
+    }
+    if (Name == QLatin1String("references")) {
+        return ReferenceGroupLabel(Node);
+    }
+    if (Name == QLatin1String("note")) {
+        return NoteLabel(Node);
+    }
+    if (Name == QLatin1String("displayreference")) {
+        return DisplayReferenceLabel(Node);
+    }
+    return QStringLiteral("<%1>").arg(Name);
+}
+
+/**
+ * @brief Appends a description per extra attribute on a node.
+ * @param Node The element.
+ * @param Modeled The modeled attribute names.
+ * @param ElementLabel The label for the element, such as <rfc>.
+ * @param Descriptions Appended to, one per extra attribute.
+ */
+static void AppendExtraAttributeDescriptions(xmlNodePtr Node,
+                                             const QVector<const char*>& Modeled,
+                                             const QString& ElementLabel,
+                                             QStringList& Descriptions)
+{
+    for (const QString& Name : ExtraAttributeNames(Node, Modeled)) {
+        Descriptions.append(PreservedDescription(
+            Node, QStringLiteral("attribute %1 on %2").arg(Name, ElementLabel)));
+    }
+}
+
+/**
+ * @brief Appends a description per namespace declared on a node.
+ *
+ * The xi namespace is the editor's own infrastructure (it writes
+ * xi:include elements), so it is not preserved content and is
+ * skipped. Any other namespace is genuinely unmodeled and is named.
+ * @param Node The element.
+ * @param ElementLabel The label for the element, such as <rfc>.
+ * @param Descriptions Appended to, one per namespace.
+ */
+static void AppendNamespaceDescriptions(xmlNodePtr Node,
+                                        const QString& ElementLabel,
+                                        QStringList& Descriptions)
+{
+    if (Node == nullptr) {
+        return;
+    }
+    for (xmlNsPtr Ns = Node->nsDef; Ns != nullptr; Ns = Ns->next) {
+        QString Prefix = TextFromXmlChars(Ns->prefix);
+        if (Prefix == QLatin1String("xi")) {
+            continue;
+        }
+        QString What = Prefix.isEmpty()
+            ? QStringLiteral("default namespace")
+            : QStringLiteral("namespace %1").arg(Prefix);
+        Descriptions.append(PreservedDescription(
+            Node, QStringLiteral("%1 declared on %2").arg(What, ElementLabel)));
+    }
+}
+
+/**
+ * @brief Appends a description for one non-element child node.
+ *
+ * Comments name where they sit and, when they hold text, what
+ * they say (capped at 60 characters). Processing instructions
+ * name their target, entity references their name, and stray
+ * text its snippet. Whitespace-only text adds nothing.
+ * @param Child The comment, processing instruction, entity
+ *        reference, text, or CDATA node.
+ * @param ParentLabel The label for the parent, such as <middle>.
+ * @param Descriptions Appended to.
+ */
+static void AppendChildNodeDescription(xmlNodePtr Child,
+                                       const QString& ParentLabel,
+                                       QStringList& Descriptions)
+{
+    if (Child == nullptr) {
+        return;
+    }
+    // Bugs 564/566: a comment or a processing instruction is covered by the
+    // File > Comments and Processing Instructions dialog, so it is not
+    // preserved content. The entity-reference and stray-text branches below
+    // are untouched: those are not covered by the dialog.
+    if (IsCommentKind(Child)) {
+        return;
+    }
+    if (IsPiKind(Child)) {
+        return;
+    }
+    if (IsEntityRefKind(Child)) {
+        QString Name = TextFromXmlChars(Child->name);
+        Descriptions.append(PreservedDescription(
+            Child, QStringLiteral("entity reference &%1; in %2")
+                       .arg(Name, ParentLabel)));
+        return;
+    }
+    if ((IsTextKind(Child) || IsCdataKind(Child)) &&
+        !DocDocument::IsWhitespaceText(Child)) {
+        QString Text = ShortSnippet(DocDocument::NodeText(Child));
+        Descriptions.append(PreservedDescription(
+            Child, QStringLiteral("text in %1: \"%2\"").arg(ParentLabel, Text)));
+    }
+}
+
+/**
+ * @brief Appends a description per preserved block in a body parent.
+ * @param Parent The section, abstract, or note.
+ * @param Descriptions Appended to.
+ */
+static void AppendPreservedBodyDescriptions(xmlNodePtr Parent,
+                                            QStringList& Descriptions)
+{
+    QString ParentLabel = LabelFor(Parent);
+    for (const DocPreservedItem& Item : DocDocument::PreservedBodyNodes(Parent)) {
+        xmlNodePtr Node = Item.Node;
+        if (Node == nullptr) {
+            continue;
+        }
+        if (IsElementKind(Node)) {
+            Descriptions.append(PreservedDescription(
+                Node, QStringLiteral("element <%1> in %2")
+                          .arg(TextFromXmlChars(Node->name), ParentLabel)));
+            continue;
+        }
+        AppendChildNodeDescription(Node, ParentLabel, Descriptions);
+    }
+}
+
+/**
+ * @brief Appends a description per preserved item in a <postal> element.
+ * @param Postal The postal element.
+ * @param PostalLabel The label for it, such as <postal> in <address>.
+ * @param Descriptions Appended to.
+ */
+static void AppendPostalPreservedDescriptions(xmlNodePtr Postal,
+                                              const QString& PostalLabel,
+                                              QStringList& Descriptions)
+{
+    if (Postal == nullptr) {
+        return;
+    }
+    AppendExtraAttributeDescriptions(Postal, {}, PostalLabel, Descriptions);
+    AppendNamespaceDescriptions(Postal, PostalLabel, Descriptions);
+    // A postal element is either structured parts or free-form
+    // lines, never both: the first kind seen wins, and the other
+    // kind stays preserved.
+    bool UsesLines = false;
+    bool SawKind = false;
+    QSet<QString> SawParts;
+    for (xmlNodePtr Child = Postal->children; Child != nullptr;
+         Child = Child->next) {
+        if (IsElementKind(Child)) {
+            QString Name = TextFromXmlChars(Child->name);
+            QString ChildLabel =
+                QStringLiteral("<%1> in %2").arg(Name, PostalLabel);
+            if (Name == QLatin1String("postalLine")) {
+                if (!SawKind) {
+                    UsesLines = true;
+                    SawKind = true;
+                }
+                if (!UsesLines) {
+                    Descriptions.append(PreservedDescription(
+                        Child, QStringLiteral(
+                            "postalLine after structured address parts in %1")
+                            .arg(PostalLabel)));
+                }
+                AppendExtraAttributeDescriptions(Child, {}, ChildLabel,
+                                                 Descriptions);
+                AppendNamespaceDescriptions(Child, ChildLabel, Descriptions);
+                continue;
+            }
+            if (IsPostalPartName(Name)) {
+                if (!SawKind) {
+                    UsesLines = false;
+                    SawKind = true;
+                }
+                if (UsesLines) {
+                    Descriptions.append(PreservedDescription(
+                        Child, QStringLiteral(
+                            "%1 after postal lines in %2").arg(Name, PostalLabel)));
+                } else if (SawParts.contains(Name)) {
+                    Descriptions.append(PreservedDescription(
+                        Child, QStringLiteral("duplicate <%1> in %2")
+                                  .arg(Name, PostalLabel)));
+                }
+                SawParts.insert(Name);
+                AppendExtraAttributeDescriptions(Child, {}, ChildLabel,
+                                                 Descriptions);
+                AppendNamespaceDescriptions(Child, ChildLabel, Descriptions);
+                continue;
+            }
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in %2")
+                           .arg(Name, PostalLabel)));
+            continue;
+        }
+        AppendChildNodeDescription(Child, PostalLabel, Descriptions);
+    }
+}
+
+/**
+ * @brief Appends a description per preserved item in an <address> element.
+ * @param Address The address element.
+ * @param AddressLabel The label for it, such as <address> in <author>.
+ * @param Descriptions Appended to.
+ */
+static void AppendAddressPreservedDescriptions(xmlNodePtr Address,
+                                               const QString& AddressLabel,
+                                               QStringList& Descriptions)
+{
+    if (Address == nullptr) {
+        return;
+    }
+    bool SawPostal = false;
+    bool SawPhone = false;
+    bool SawEmail = false;
+    bool SawUri = false;
+    for (xmlNodePtr Child = Address->children; Child != nullptr;
+         Child = Child->next) {
+        if (IsElementKind(Child)) {
+            QString Name = TextFromXmlChars(Child->name);
+            if (Name == QLatin1String("postal") && !SawPostal) {
+                SawPostal = true;
+                AppendPostalPreservedDescriptions(
+                    Child, QStringLiteral("<postal> in %1").arg(AddressLabel),
+                    Descriptions);
+                continue;
+            }
+            if (Name == QLatin1String("phone") && !SawPhone) {
+                SawPhone = true;
+                continue;
+            }
+            if (Name == QLatin1String("email") && !SawEmail) {
+                SawEmail = true;
+                continue;
+            }
+            if (Name == QLatin1String("uri") && !SawUri) {
+                SawUri = true;
+                continue;
+            }
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in %2")
+                           .arg(Name, AddressLabel)));
+            continue;
+        }
+        AppendChildNodeDescription(Child, AddressLabel, Descriptions);
+    }
+}
+
+/**
+ * @brief Appends a description per preserved item in an <author> element.
+ * @param Author The author element.
+ * @param Descriptions Appended to.
+ */
+static void AppendAuthorPreservedDescriptions(xmlNodePtr Author,
+                                              QStringList& Descriptions)
+{
+    if (Author == nullptr) {
+        return;
+    }
+    QString AuthorLabelText = AuthorLabel(Author);
+    AppendNamespaceDescriptions(Author, AuthorLabelText, Descriptions);
+    for (xmlAttrPtr Attribute = Author->properties; Attribute != nullptr;
          Attribute = Attribute->next) {
         QString Name = TextFromXmlChars(Attribute->name);
-        if (Name != QLatin1String("removeInRFC")) {
-            return true;
+        if (Name == QLatin1String("fullname") ||
+            Name == QLatin1String("initials") ||
+            Name == QLatin1String("surname")) {
+            continue;
         }
+        if (Name == QLatin1String("role")) {
+            QString Role = DocDocument::NodeAttribute(Author, "role");
+            if (Role == QLatin1String("editor")) {
+                continue;
+            }
+        }
+        Descriptions.append(PreservedDescription(
+            Author, QStringLiteral("attribute %1 on %2")
+                        .arg(Name, AuthorLabelText)));
     }
-    if (Note->nsDef != nullptr) {
-        return true;
+    bool SawOrganization = false;
+    bool SawAddress = false;
+    for (xmlNodePtr Child = Author->children; Child != nullptr;
+         Child = Child->next) {
+        if (IsElementKind(Child)) {
+            QString Name = TextFromXmlChars(Child->name);
+            if (Name == QLatin1String("organization") && !SawOrganization) {
+                SawOrganization = true;
+                QString ChildLabel = QStringLiteral("<organization> in %1")
+                    .arg(AuthorLabelText);
+                AppendExtraAttributeDescriptions(Child, {}, ChildLabel,
+                                                 Descriptions);
+                AppendNamespaceDescriptions(Child, ChildLabel, Descriptions);
+                continue;
+            }
+            if (Name == QLatin1String("address") && !SawAddress) {
+                SawAddress = true;
+                QString ChildLabel = QStringLiteral("<address> in %1")
+                    .arg(AuthorLabelText);
+                AppendExtraAttributeDescriptions(Child, {}, ChildLabel,
+                                                 Descriptions);
+                AppendNamespaceDescriptions(Child, ChildLabel, Descriptions);
+                AppendAddressPreservedDescriptions(Child, ChildLabel,
+                                                   Descriptions);
+                continue;
+            }
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in %2")
+                           .arg(Name, AuthorLabelText)));
+            continue;
+        }
+        AppendChildNodeDescription(Child, AuthorLabelText, Descriptions);
     }
-    xmlNodePtr NameNode = DocDocument::ChildElement(Note, "name");
-    if (NameNode != nullptr &&
-        (NameNode->properties != nullptr || NameNode->nsDef != nullptr)) {
-        return true;
-    }
-    return !DocDocument::PreservedBodyNodes(Note).isEmpty();
 }
 
 /**
- * @brief True when a reference entry holds preserved content.
- * @param Entry The <reference> element.
- * @return True when preserved content exists in the entry.
+ * @brief Appends a description per preserved item in a section.
+ *
+ * Bug 561: only an attribute other than the modeled ones
+ * counts. The anchor, numbered, toc, and removeInRFC attributes
+ * are edited in the section form (Bug 562), so they are not
+ * preserved content; the old check counted any attribute.
+ * @param Section The section element.
+ * @param Descriptions Appended to.
  */
-static bool ReferenceHasPreservedContent(xmlNodePtr Entry)
+static void AppendSectionPreservedDescriptions(xmlNodePtr Section,
+                                               QStringList& Descriptions)
+{
+    if (Section == nullptr) {
+        return;
+    }
+    QString Label = SectionLabel(Section);
+    AppendExtraAttributeDescriptions(Section, { "anchor", "numbered", "toc", "removeInRFC" }, Label,
+                                     Descriptions);
+    AppendNamespaceDescriptions(Section, Label, Descriptions);
+    AppendPreservedBodyDescriptions(Section, Descriptions);
+    for (xmlNodePtr Child : DocDocument::ChildSectionNodes(Section)) {
+        AppendSectionPreservedDescriptions(Child, Descriptions);
+    }
+}
+
+/**
+ * @brief Appends a description per preserved item in a <boilerplate> element.
+ *
+ * Bug 565: a boilerplate is modeled by the editor (its sections show in the
+ * outline and are editable like any section), so it is not preserved content
+ * itself. Only an attribute on the element, a namespace, or preserved content
+ * inside a section counts, exactly as for a middle section.
+ * @param Boilerplate The boilerplate element.
+ * @param Descriptions Appended to.
+ */
+static void AppendBoilerplatePreservedDescriptions(xmlNodePtr Boilerplate,
+                                                   QStringList& Descriptions)
+{
+    if (Boilerplate == nullptr) {
+        return;
+    }
+    QString Label = QStringLiteral("<boilerplate>");
+    AppendExtraAttributeDescriptions(Boilerplate, {}, Label, Descriptions);
+    AppendNamespaceDescriptions(Boilerplate, Label, Descriptions);
+    for (xmlNodePtr Child = Boilerplate->children; Child != nullptr;
+         Child = Child->next) {
+        if (IsElementKind(Child)) {
+            if (DocDocument::NodeNameEquals(Child, "section")) {
+                AppendSectionPreservedDescriptions(Child, Descriptions);
+                continue;
+            }
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in %2")
+                           .arg(TextFromXmlChars(Child->name), Label)));
+            continue;
+        }
+        AppendChildNodeDescription(Child, Label, Descriptions);
+    }
+}
+
+/**
+ * @brief Appends a description per preserved item in a <note> element.
+ * @param Note The note element.
+ * @param Descriptions Appended to.
+ */
+static void AppendNotePreservedDescriptions(xmlNodePtr Note,
+                                            QStringList& Descriptions)
+{
+    if (Note == nullptr) {
+        return;
+    }
+    QString Label = NoteLabel(Note);
+    AppendExtraAttributeDescriptions(Note, { "removeInRFC" }, Label,
+                                     Descriptions);
+    AppendNamespaceDescriptions(Note, Label, Descriptions);
+    xmlNodePtr NameNode = DocDocument::ChildElement(Note, "name");
+    if (NameNode != nullptr) {
+        QString NameLabel = QStringLiteral("<name> in %1").arg(Label);
+        AppendExtraAttributeDescriptions(NameNode, {}, NameLabel,
+                                         Descriptions);
+        AppendNamespaceDescriptions(NameNode, NameLabel, Descriptions);
+    }
+    AppendPreservedBodyDescriptions(Note, Descriptions);
+}
+
+/**
+ * @brief Appends a description per preserved item in a <reference> entry.
+ * @param Entry The reference element.
+ * @param Descriptions Appended to.
+ */
+static void AppendReferencePreservedDescriptions(xmlNodePtr Entry,
+                                                 QStringList& Descriptions)
 {
     if (Entry == nullptr) {
-        return false;
+        return;
     }
-    if (NodeHasExtraAttribute(Entry, { "anchor", "target" }) ||
-        Entry->nsDef != nullptr) {
-        return true;
-    }
+    QString Label = ReferenceLabel(Entry);
+    AppendExtraAttributeDescriptions(Entry, { "anchor", "target" }, Label,
+                                     Descriptions);
+    AppendNamespaceDescriptions(Entry, Label, Descriptions);
     xmlNodePtr Front = DocDocument::ChildElement(Entry, "front");
     if (Front != nullptr) {
-        if (Front->properties != nullptr || Front->nsDef != nullptr) {
-            return true;
-        }
+        QString FrontLabel = QStringLiteral("<front> in %1").arg(Label);
+        AppendExtraAttributeDescriptions(Front, {}, FrontLabel, Descriptions);
+        AppendNamespaceDescriptions(Front, FrontLabel, Descriptions);
         bool SawTitle = false;
         bool SawDate = false;
         for (xmlNodePtr Child = Front->children; Child != nullptr;
@@ -4565,46 +4964,46 @@ static bool ReferenceHasPreservedContent(xmlNodePtr Entry)
                 QString Name = TextFromXmlChars(Child->name);
                 if (Name == QLatin1String("title")) {
                     if (SawTitle) {
-                        return true;
+                        Descriptions.append(PreservedDescription(
+                            Child, QStringLiteral("duplicate <title> in %1")
+                                      .arg(Label)));
                     }
                     SawTitle = true;
                     continue;
                 }
                 if (Name == QLatin1String("seriesInfo")) {
-                    if (NodeHasExtraAttribute(Child, { "name", "value" }) ||
-                        Child->nsDef != nullptr) {
-                        return true;
-                    }
+                    QString ChildLabel = QStringLiteral("<seriesInfo> in %1")
+                        .arg(Label);
+                    AppendExtraAttributeDescriptions(Child, { "name", "value" },
+                                                     ChildLabel, Descriptions);
+                    AppendNamespaceDescriptions(Child, ChildLabel, Descriptions);
                     continue;
                 }
                 if (Name == QLatin1String("author")) {
-                    if (DocDocument::AuthorHasPreservedContent(Child)) {
-                        return true;
-                    }
+                    AppendAuthorPreservedDescriptions(Child, Descriptions);
                     continue;
                 }
                 if (Name == QLatin1String("date")) {
                     if (SawDate) {
-                        return true;
+                        Descriptions.append(PreservedDescription(
+                            Child, QStringLiteral("duplicate <date> in %1")
+                                      .arg(Label)));
                     }
                     SawDate = true;
-                    if (NodeHasExtraAttribute(Child,
-                                              { "day", "month", "year" }) ||
-                        Child->nsDef != nullptr) {
-                        return true;
-                    }
+                    QString ChildLabel = QStringLiteral("<date> in %1")
+                        .arg(Label);
+                    AppendExtraAttributeDescriptions(
+                        Child, { "day", "month", "year" }, ChildLabel,
+                        Descriptions);
+                    AppendNamespaceDescriptions(Child, ChildLabel, Descriptions);
                     continue;
                 }
-                return true;
+                Descriptions.append(PreservedDescription(
+                    Child, QStringLiteral("element <%1> in %2")
+                               .arg(Name, FrontLabel)));
+                continue;
             }
-            if (IsCommentKind(Child) || IsPiKind(Child) ||
-                IsEntityRefKind(Child)) {
-                return true;
-            }
-            if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-                !DocDocument::IsWhitespaceText(Child)) {
-                return true;
-            }
+            AppendChildNodeDescription(Child, FrontLabel, Descriptions);
         }
     }
     bool SawStream = false;
@@ -4615,6 +5014,18 @@ static bool ReferenceHasPreservedContent(xmlNodePtr Entry)
         if (IsElementKind(Child)) {
             QString Name = TextFromXmlChars(Child->name);
             if (Name == QLatin1String("front")) {
+                continue;
+            }
+            // Bug 567: a seriesInfo directly under <reference> is modeled
+            // (the reference form reads it), so it is not preserved content
+            // itself. Only an attribute outside name/value, or a namespace,
+            // counts, exactly as for a seriesInfo inside <front>.
+            if (Name == QLatin1String("seriesInfo")) {
+                QString ChildLabel = QStringLiteral("<seriesInfo> in %1")
+                    .arg(Label);
+                AppendExtraAttributeDescriptions(Child, { "name", "value" },
+                                                 ChildLabel, Descriptions);
+                AppendNamespaceDescriptions(Child, ChildLabel, Descriptions);
                 continue;
             }
             if (Name == QLatin1String("stream") && !SawStream) {
@@ -4632,41 +5043,112 @@ static bool ReferenceHasPreservedContent(xmlNodePtr Entry)
                 SawAnnotation = true;
                 continue;
             }
-            return true;
+            if (Name == QLatin1String("stream") ||
+                Name == QLatin1String("refcontent") ||
+                Name == QLatin1String("annotation")) {
+                Descriptions.append(PreservedDescription(
+                    Child, QStringLiteral("duplicate <%1> in %2")
+                               .arg(Name, Label)));
+                continue;
+            }
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in %2")
+                           .arg(Name, Label)));
+            continue;
         }
-        if (IsCommentKind(Child) || IsPiKind(Child) || IsEntityRefKind(Child)) {
-            return true;
-        }
-        if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-            !DocDocument::IsWhitespaceText(Child)) {
-            return true;
-        }
+        AppendChildNodeDescription(Child, Label, Descriptions);
     }
-    return false;
 }
 
 /**
- * @brief True when a reference group holds preserved content.
- * @param Group The <references> element.
- * @return True when preserved content exists in the group.
+ * @brief True when this node is an <xi:include> element.
+ *
+ * The editor fetches the included bibliography entry on open
+ * (DocDocument::ReferenceIncludeNodes), so an include in a
+ * reference list is modeled content, not preserved content.
+ * The test is the same as ReferenceIncludeNodes uses: the local
+ * name "include" in the XInclude namespace.
+ * @param Node The node to test, borrowed.
+ * @return True when it is an <xi:include> element.
  */
-static bool ReferenceGroupHasPreservedContent(xmlNodePtr Group)
+static bool IsXIncludeNode(xmlNodePtr Node)
 {
-    if (Group == nullptr) {
+    if (Node == nullptr || !IsElementKind(Node)) {
         return false;
     }
-    if (NodeHasExtraAttribute(Group, { "anchor" }) ||
-        Group->nsDef != nullptr) {
-        return true;
+    if (TextFromXmlChars(Node->name) != QLatin1String("include")) {
+        return false;
     }
+    return Node->ns != nullptr && Node->ns->href != nullptr &&
+        TextFromXmlChars(Node->ns->href) ==
+            QLatin1String(XIncludeNamespaceUri);
+}
+
+/**
+ * @brief A readable label for an <xi:include>, for a description.
+ * @param Node The include element.
+ * @return Such as <xi:include> "https://bib.ietf.org/.../reference.RFC.2119.xml".
+ */
+static QString IncludeLabel(xmlNodePtr Node)
+{
+    QString Href = DocDocument::NodeAttribute(Node, "href").trimmed();
+    if (!Href.isEmpty()) {
+        return QStringLiteral("<xi:include> \"%1\"").arg(Href);
+    }
+    return QStringLiteral("<xi:include>");
+}
+
+/**
+ * @brief Appends a description per preserved item in an <xi:include>.
+ *
+ * Bug 561: an include in a reference list is modeled by the
+ * editor (its bibliography fetching reads it on open), so it is
+ * not preserved content itself. Only an attribute outside href,
+ * a namespace, or a child it should not hold counts.
+ * @param Node The include element.
+ * @param Descriptions Appended to.
+ */
+static void AppendIncludePreservedDescriptions(xmlNodePtr Node,
+                                               QStringList& Descriptions)
+{
+    if (Node == nullptr) {
+        return;
+    }
+    QString Label = IncludeLabel(Node);
+    AppendExtraAttributeDescriptions(Node, { "href" }, Label, Descriptions);
+    AppendNamespaceDescriptions(Node, Label, Descriptions);
+    for (xmlNodePtr Child = Node->children; Child != nullptr;
+         Child = Child->next) {
+        if (IsElementKind(Child)) {
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in %2")
+                           .arg(TextFromXmlChars(Child->name), Label)));
+            continue;
+        }
+        AppendChildNodeDescription(Child, Label, Descriptions);
+    }
+}
+
+/**
+ * @brief Appends a description per preserved item in a reference list.
+ * @param Group The references element.
+ * @param Descriptions Appended to.
+ */
+static void AppendReferenceGroupPreservedDescriptions(xmlNodePtr Group,
+                                                      QStringList& Descriptions)
+{
+    if (Group == nullptr) {
+        return;
+    }
+    QString Label = ReferenceGroupLabel(Group);
+    AppendExtraAttributeDescriptions(Group, { "anchor" }, Label, Descriptions);
+    AppendNamespaceDescriptions(Group, Label, Descriptions);
     for (xmlNodePtr Child = Group->children; Child != nullptr;
          Child = Child->next) {
         if (IsElementKind(Child)) {
             QString Name = TextFromXmlChars(Child->name);
             if (Name == QLatin1String("reference")) {
-                if (ReferenceHasPreservedContent(Child)) {
-                    return true;
-                }
+                AppendReferencePreservedDescriptions(Child, Descriptions);
                 continue;
             }
             if (Name == QLatin1String("name")) {
@@ -4676,28 +5158,27 @@ static bool ReferenceGroupHasPreservedContent(xmlNodePtr Group)
             // preserved itself, but preserved content inside
             // it still counts for the document as a whole.
             if (Name == QLatin1String("referencegroup")) {
-                if (NodeHasExtraAttribute(Child, { "anchor", "derivedAnchor",
-                                                   "target" }) ||
-                    Child->nsDef != nullptr) {
-                    return true;
-                }
+                QString ChildLabel = QStringLiteral("<referencegroup> in %1")
+                    .arg(Label);
+                AppendExtraAttributeDescriptions(
+                    Child, { "anchor", "derivedAnchor", "target" }, ChildLabel,
+                    Descriptions);
+                AppendNamespaceDescriptions(Child, ChildLabel, Descriptions);
                 for (xmlNodePtr Inner = Child->children; Inner != nullptr;
                      Inner = Inner->next) {
                     if (IsElementKind(Inner)) {
-                        if (!DocDocument::NodeNameEquals(Inner, "reference") ||
-                            ReferenceHasPreservedContent(Inner)) {
-                            return true;
+                        if (!DocDocument::NodeNameEquals(Inner, "reference")) {
+                            Descriptions.append(PreservedDescription(
+                                Inner, QStringLiteral("element <%1> in %2")
+                                           .arg(TextFromXmlChars(Inner->name),
+                                                ChildLabel)));
+                            continue;
                         }
+                        AppendReferencePreservedDescriptions(Inner,
+                                                             Descriptions);
                         continue;
                     }
-                    if (IsCommentKind(Inner) || IsPiKind(Inner) ||
-                        IsEntityRefKind(Inner)) {
-                        return true;
-                    }
-                    if ((IsTextKind(Inner) || IsCdataKind(Inner)) &&
-                        !DocDocument::IsWhitespaceText(Inner)) {
-                        return true;
-                    }
+                    AppendChildNodeDescription(Inner, ChildLabel, Descriptions);
                 }
                 continue;
             }
@@ -4705,37 +5186,88 @@ static bool ReferenceGroupHasPreservedContent(xmlNodePtr Group)
             // preserved itself, but preserved content inside
             // it still counts for the document as a whole.
             if (Name == QLatin1String("references")) {
-                if (ReferenceGroupHasPreservedContent(Child)) {
-                    return true;
-                }
+                AppendReferenceGroupPreservedDescriptions(Child, Descriptions);
                 continue;
             }
-            return true;
+            // An <xi:include> in a reference list is modeled: the
+            // editor fetches the included bibliography entry on
+            // open (Bug 561), so it is not preserved content itself.
+            if (IsXIncludeNode(Child)) {
+                AppendIncludePreservedDescriptions(Child, Descriptions);
+                continue;
+            }
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in %2")
+                           .arg(Name, Label)));
+            continue;
         }
-        if (IsCommentKind(Child) || IsPiKind(Child) || IsEntityRefKind(Child)) {
-            return true;
-        }
-        if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-            !DocDocument::IsWhitespaceText(Child)) {
-            return true;
-        }
+        AppendChildNodeDescription(Child, Label, Descriptions);
     }
-    return false;
 }
 
-bool DocDocument::HasPreservedContent() const
+/**
+ * @brief Appends a description per preserved item in a <displayreference>.
+ *
+ * Bug 561: a displayreference is modeled by the editor (Bug 405),
+ * so it is not preserved content itself. Only an attribute outside
+ * to/target, a namespace, or a child it should not hold counts.
+ * @param Node The displayreference element.
+ * @param Descriptions Appended to.
+ */
+static void AppendDisplayReferencePreservedDescriptions(xmlNodePtr Node,
+                                                        QStringList& Descriptions)
 {
+    if (Node == nullptr) {
+        return;
+    }
+    QString Label = DisplayReferenceLabel(Node);
+    AppendExtraAttributeDescriptions(Node, { "to", "target" }, Label,
+                                     Descriptions);
+    AppendNamespaceDescriptions(Node, Label, Descriptions);
+    for (xmlNodePtr Child = Node->children; Child != nullptr;
+         Child = Child->next) {
+        if (IsElementKind(Child)) {
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in %2")
+                           .arg(TextFromXmlChars(Child->name), Label)));
+            continue;
+        }
+        AppendChildNodeDescription(Child, Label, Descriptions);
+    }
+}
+
+/**
+ * @brief The preserved content in the document, one description per item.
+ *
+ * This is the single walk behind HasPreservedContent, so the two
+ * can never disagree: HasPreservedContent is true exactly when
+ * this list is non-empty. Each description names the actual
+ * content and where it sits, such as "Line 312: comment in
+ * <middle>: ...". Bug 561: the Open dialog shows these instead
+ * of generic examples, and the normal content below no longer
+ * counts as preserved.
+ * @return The descriptions, in document order; empty when there
+ *         is no preserved content.
+ */
+QStringList DocDocument::PreservedContentDescriptions() const
+{
+    QStringList Descriptions;
     xmlNodePtr Rfc = RfcNode();
     if (Rfc == nullptr) {
-        return false;
+        return Descriptions;
     }
     // The modeled <rfc> attributes are docName, category, ipr,
-    // and submissionType: the old writer modeled no others.
-    if (NodeHasExtraAttribute(Rfc, { "docName", "category", "ipr",
-                                     "submissionType" }) ||
-        Rfc->nsDef != nullptr) {
-        return true;
-    }
+    // submissionType, consensus, sortRefs, symRefs, tocInclude,
+    // tocDepth, indexInclude, obsoletes, updates, version, and
+    // lang (xml:lang): the first five are standard attributes
+    // (Bug 561); the rest are edited or shown on the Document
+    // Settings page (Bug 563). version and lang are display-only.
+    AppendExtraAttributeDescriptions(
+        Rfc, { "docName", "category", "ipr", "submissionType", "consensus",
+               "sortRefs", "symRefs", "tocInclude", "tocDepth", "indexInclude",
+               "obsoletes", "updates", "version", "lang" },
+        QStringLiteral("<rfc>"), Descriptions);
+    AppendNamespaceDescriptions(Rfc, QStringLiteral("<rfc>"), Descriptions);
     bool SawFront = false;
     bool SawMiddle = false;
     bool SawBack = false;
@@ -4755,17 +5287,26 @@ bool DocDocument::HasPreservedContent() const
                 SawBack = true;
                 continue;
             }
-            return true;
+            if (Name == QLatin1String("front") ||
+                Name == QLatin1String("middle") ||
+                Name == QLatin1String("back")) {
+                Descriptions.append(PreservedDescription(
+                    Child, QStringLiteral("duplicate <%1> in <rfc>").arg(Name)));
+                continue;
+            }
+            Descriptions.append(PreservedDescription(
+                Child, QStringLiteral("element <%1> in <rfc>").arg(Name)));
+            continue;
         }
-        if (IsCommentKind(Child) || IsPiKind(Child) || IsEntityRefKind(Child)) {
-            return true;
-        }
+        AppendChildNodeDescription(Child, QStringLiteral("<rfc>"),
+                                   Descriptions);
     }
     xmlNodePtr Front = FrontNode();
     if (Front != nullptr) {
-        if (Front->properties != nullptr || Front->nsDef != nullptr) {
-            return true;
-        }
+        AppendExtraAttributeDescriptions(Front, {}, QStringLiteral("<front>"),
+                                         Descriptions);
+        AppendNamespaceDescriptions(Front, QStringLiteral("<front>"),
+                                    Descriptions);
         bool SawTitle = false;
         bool SawAbstract = false;
         for (xmlNodePtr Child = Front->children; Child != nullptr;
@@ -4774,102 +5315,261 @@ bool DocDocument::HasPreservedContent() const
                 if (IsModeledFrontChild(Child, SawTitle, SawAbstract)) {
                     QString Name = TextFromXmlChars(Child->name);
                     if (Name == QLatin1String("seriesInfo")) {
-                        if (NodeHasExtraAttribute(Child, { "name", "value" }) ||
-                            Child->nsDef != nullptr) {
-                            return true;
-                        }
+                        QString ChildLabel =
+                            QStringLiteral("<seriesInfo> in <front>");
+                        AppendExtraAttributeDescriptions(
+                            Child, { "name", "value" }, ChildLabel, Descriptions);
+                        AppendNamespaceDescriptions(Child, ChildLabel,
+                                                    Descriptions);
                     } else if (Name == QLatin1String("area") ||
                                Name == QLatin1String("workgroup") ||
                                Name == QLatin1String("keyword")) {
-                        if (Child->properties != nullptr ||
-                            Child->nsDef != nullptr) {
-                            return true;
-                        }
+                        QString ChildLabel = QStringLiteral("<%1> in <front>")
+                            .arg(Name);
+                        AppendExtraAttributeDescriptions(Child, {}, ChildLabel,
+                                                         Descriptions);
+                        AppendNamespaceDescriptions(Child, ChildLabel,
+                                                    Descriptions);
                     } else if (Name == QLatin1String("note")) {
-                        if (NoteHasPreservedContent(Child)) {
-                            return true;
-                        }
+                        AppendNotePreservedDescriptions(Child, Descriptions);
                     } else if (Name == QLatin1String("abstract")) {
-                        if (!PreservedBodyNodes(Child).isEmpty()) {
-                            return true;
-                        }
-                        if (Child->properties != nullptr ||
-                            Child->nsDef != nullptr) {
-                            return true;
-                        }
+                        AppendPreservedBodyDescriptions(Child, Descriptions);
+                        AppendExtraAttributeDescriptions(
+                            Child, {}, QStringLiteral("<abstract>"), Descriptions);
+                        AppendNamespaceDescriptions(
+                            Child, QStringLiteral("<abstract>"), Descriptions);
+                    } else if (Name == QLatin1String("boilerplate")) {
+                        AppendBoilerplatePreservedDescriptions(Child, Descriptions);
                     }
                     continue;
                 }
-                return true;
+                QString Name = TextFromXmlChars(Child->name);
+                if (Name == QLatin1String("title") ||
+                    Name == QLatin1String("abstract")) {
+                    Descriptions.append(PreservedDescription(
+                        Child, QStringLiteral("duplicate <%1> in <front>")
+                                  .arg(Name)));
+                    continue;
+                }
+                Descriptions.append(PreservedDescription(
+                    Child, QStringLiteral("element <%1> in <front>").arg(Name)));
+                continue;
             }
-            if (IsCommentKind(Child) || IsPiKind(Child) ||
-                IsEntityRefKind(Child)) {
-                return true;
-            }
-            if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-                !IsWhitespaceText(Child)) {
-                return true;
-            }
+            AppendChildNodeDescription(Child, QStringLiteral("<front>"),
+                                       Descriptions);
         }
         for (xmlNodePtr Author : AuthorNodes()) {
-            if (AuthorHasPreservedContent(Author)) {
-                return true;
-            }
+            AppendAuthorPreservedDescriptions(Author, Descriptions);
         }
     }
     xmlNodePtr Middle = MiddleNode();
     if (Middle != nullptr) {
-        if (Middle->properties != nullptr || Middle->nsDef != nullptr) {
-            return true;
-        }
+        AppendExtraAttributeDescriptions(Middle, {}, QStringLiteral("<middle>"),
+                                         Descriptions);
+        AppendNamespaceDescriptions(Middle, QStringLiteral("<middle>"),
+                                    Descriptions);
         for (xmlNodePtr Child = Middle->children; Child != nullptr;
              Child = Child->next) {
             if (IsElementKind(Child)) {
                 if (NodeNameEquals(Child, "section")) {
-                    if (SectionHasPreservedContent(Child)) {
-                        return true;
-                    }
+                    AppendSectionPreservedDescriptions(Child, Descriptions);
                     continue;
                 }
-                return true;
+                Descriptions.append(PreservedDescription(
+                    Child, QStringLiteral("element <%1> in <middle>")
+                               .arg(TextFromXmlChars(Child->name))));
+                continue;
             }
-            if (IsCommentKind(Child) || IsPiKind(Child) ||
-                IsEntityRefKind(Child)) {
-                return true;
-            }
-            if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-                !IsWhitespaceText(Child)) {
-                return true;
-            }
+            AppendChildNodeDescription(Child, QStringLiteral("<middle>"),
+                                       Descriptions);
         }
     }
     xmlNodePtr Back = BackNode();
     if (Back != nullptr) {
-        if (Back->properties != nullptr || Back->nsDef != nullptr) {
-            return true;
-        }
+        AppendExtraAttributeDescriptions(Back, {}, QStringLiteral("<back>"),
+                                         Descriptions);
+        AppendNamespaceDescriptions(Back, QStringLiteral("<back>"),
+                                    Descriptions);
         for (xmlNodePtr Child = Back->children; Child != nullptr;
              Child = Child->next) {
             if (IsElementKind(Child)) {
                 if (NodeNameEquals(Child, "references")) {
-                    if (ReferenceGroupHasPreservedContent(Child)) {
-                        return true;
-                    }
+                    AppendReferenceGroupPreservedDescriptions(Child,
+                                                              Descriptions);
                     continue;
                 }
-                return true;
+                // Bug 561: a displayreference is modeled (Bug 405),
+                // so it is not preserved content itself.
+                if (NodeNameEquals(Child, "displayreference")) {
+                    AppendDisplayReferencePreservedDescriptions(Child,
+                                                                Descriptions);
+                    continue;
+                }
+                // Bug 561 v2: a section under <back> is an appendix,
+                // which is modeled (Bug 453 closed): it shows in the
+                // outline, it is editable, and Add/Remove/Move work
+                // on it. It is not preserved content itself. Only
+                // preserved content inside it counts, exactly as for
+                // a middle section.
+                if (NodeNameEquals(Child, "section")) {
+                    AppendSectionPreservedDescriptions(Child, Descriptions);
+                    continue;
+                }
+                Descriptions.append(PreservedDescription(
+                    Child, QStringLiteral("element <%1> in <back>")
+                               .arg(TextFromXmlChars(Child->name))));
+                continue;
             }
-            if (IsCommentKind(Child) || IsPiKind(Child) ||
-                IsEntityRefKind(Child)) {
-                return true;
-            }
-            if ((IsTextKind(Child) || IsCdataKind(Child)) &&
-                !IsWhitespaceText(Child)) {
-                return true;
-            }
+            AppendChildNodeDescription(Child, QStringLiteral("<back>"),
+                                       Descriptions);
         }
     }
-    return false;
+    return Descriptions;
+}
+
+/**
+ * @brief True when any part of the document holds preserved content.
+ * @return True when preserved content exists anywhere.
+ */
+bool DocDocument::HasPreservedContent() const
+{
+    // Bug 561: the boolean is derived from the descriptive walk,
+    // so the two can never disagree.
+    return !PreservedContentDescriptions().isEmpty();
+}
+
+/**
+ * @brief True when a comment or PI under a parent is covered by the Comments
+ *        and Processing Instructions dialog (Bugs 564/566).
+ *
+ * The dialog covers the same containers the preserved-content walk visits:
+ * the document, <rfc>, <front>, <middle>, <back>, <boilerplate>, a reference
+ * or its <front>, a reference list or group, a displayreference, an
+ * <xi:include>, and an author, address, or postal element. A comment
+ * directly in a section, abstract, or note body is already editable in the
+ * text pane, so the dialog does not list it; a PI at the same level has no
+ * pane editor, so the dialog does list it. Comments and PIs nested inside a
+ * block element (<t>, a list item, a table cell, artwork, sourcecode, a
+ * <name>) are not covered: the walk never flags them individually either.
+ * @param Parent The parent element, or nullptr at document level.
+ * @param IsPi True for a processing instruction, false for a comment.
+ * @return True when the dialog covers a node under this parent.
+ */
+static bool CommentItemIsCovered(xmlNodePtr Parent, bool IsPi)
+{
+    if (Parent == nullptr) {
+        return true;
+    }
+    if (!IsElementKind(Parent)) {
+        return false;
+    }
+    QString Name = TextFromXmlChars(Parent->name);
+    if (Name == QLatin1String("section") ||
+        Name == QLatin1String("abstract") ||
+        Name == QLatin1String("note")) {
+        return IsPi;
+    }
+    return Name == QLatin1String("rfc") ||
+        Name == QLatin1String("front") ||
+        Name == QLatin1String("middle") ||
+        Name == QLatin1String("back") ||
+        Name == QLatin1String("boilerplate") ||
+        Name == QLatin1String("reference") ||
+        Name == QLatin1String("references") ||
+        Name == QLatin1String("referencegroup") ||
+        Name == QLatin1String("displayreference") ||
+        Name == QLatin1String("include") ||
+        Name == QLatin1String("author") ||
+        Name == QLatin1String("address") ||
+        Name == QLatin1String("postal");
+}
+
+/**
+ * @brief The container label for a comment or PI item.
+ *
+ * A <front> inside a <reference> names its reference, so the dialog can tell
+ * it apart from the document front.
+ * @param Parent The parent element, or nullptr at document level.
+ * @return The label, such as "<middle>" or section "Wire Protocol".
+ */
+static QString CommentItemContainerLabel(xmlNodePtr Parent)
+{
+    if (Parent == nullptr) {
+        return QStringLiteral("Document");
+    }
+    if (TextFromXmlChars(Parent->name) == QLatin1String("front") &&
+        Parent->parent != nullptr &&
+        TextFromXmlChars(Parent->parent->name) == QLatin1String("reference")) {
+        return QStringLiteral("<front> in %1").arg(ReferenceLabel(Parent->parent));
+    }
+    return LabelFor(Parent);
+}
+
+/**
+ * @brief Collects the comment and PI items under a node, in document order.
+ * @param Parent The node to walk below (borrowed).
+ * @param Items Appended to.
+ */
+static void CollectCommentItems(xmlNodePtr Parent,
+                                QVector<DocCommentItem>& Items)
+{
+    if (Parent == nullptr) {
+        return;
+    }
+    for (xmlNodePtr Child = Parent->children; Child != nullptr;
+         Child = Child->next) {
+        if (IsCommentKind(Child) || IsPiKind(Child)) {
+            bool IsPi = IsPiKind(Child);
+            if (CommentItemIsCovered(Parent, IsPi)) {
+                DocCommentItem Item;
+                Item.Node = Child;
+                Item.Parent = Parent;
+                Item.IsProcessingInstruction = IsPi;
+                Item.Line = Child->line > 0 ? Child->line : 0;
+                Item.ContainerLabel = CommentItemContainerLabel(Parent);
+                Item.Target = IsPi ? TextFromXmlChars(Child->name) : QString();
+                Item.Text = DocDocument::NodeText(Child);
+                Items.append(Item);
+            }
+            continue;
+        }
+        if (IsElementKind(Child)) {
+            CollectCommentItems(Child, Items);
+        }
+    }
+}
+
+QVector<DocCommentItem> DocDocument::CommentItems() const
+{
+    QVector<DocCommentItem> Items;
+    if (_Document != nullptr) {
+        // Document-level comments and PIs, except the "used as an aid"
+        // comment (Bug 505): the editor re-adds it on save, so the dialog
+        // must not offer to edit or delete it.
+        for (xmlNodePtr Child = _Document->children; Child != nullptr;
+             Child = Child->next) {
+            if (!IsCommentKind(Child) && !IsPiKind(Child)) {
+                continue;
+            }
+            if (IsCommentKind(Child) &&
+                DocDocument::NodeText(Child).contains(
+                    QStringLiteral("InternetDraftEditor"))) {
+                continue;
+            }
+            DocCommentItem Item;
+            Item.Node = Child;
+            Item.Parent = nullptr;
+            Item.IsProcessingInstruction = IsPiKind(Child);
+            Item.Line = Child->line > 0 ? Child->line : 0;
+            Item.ContainerLabel = QStringLiteral("Document");
+            Item.Target = Item.IsProcessingInstruction
+                ? TextFromXmlChars(Child->name) : QString();
+            Item.Text = DocDocument::NodeText(Child);
+            Items.append(Item);
+        }
+    }
+    CollectCommentItems(RfcNode(), Items);
+    return Items;
 }
 
 /**
@@ -5393,21 +6093,70 @@ static void UpdateWriteDefaults(xmlNodePtr Rfc)
 }
 
 /**
+ * @brief True when a document-level child is kept and written back.
+ *
+ * A document type declaration, a comment, and a processing
+ * instruction outside <rfc> are kept (Bug 559): they are valid
+ * content, and DocumentXmlText writes them back in place. The
+ * tool's own "used as an aid" comment is kept only when the
+ * caller is not already writing it (AddAidComment), so it is
+ * never duplicated and never lost. Anything else at this level
+ * writes nothing: whitespace is formatting, and non-whitespace
+ * text and entity references are not well-formed XML outside
+ * the root, so they cannot occur in a file the editor can open.
+ * @param Child The document-level child to test.
+ * @param AddAidComment True when the caller writes the aid comment.
+ * @return True when the child is written back.
+ */
+static bool DocumentChildIsPreserved(xmlNodePtr Child, bool AddAidComment)
+{
+    if (Child == nullptr) {
+        return false;
+    }
+    if (Child->type == XML_DTD_NODE) {
+        return true;
+    }
+    if (IsCommentKind(Child)) {
+        if (AddAidComment && Child->content != nullptr) {
+            QString Comment = TextFromXmlChars(
+                reinterpret_cast<const xmlChar*>(Child->content));
+            if (Comment.contains(QStringLiteral("InternetDraftEditor"))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (IsPiKind(Child)) {
+        return true;
+    }
+    return false;
+}
+
+/**
  * @brief The exact XML text WriteXml writes for a document.
  *
  * This is the single serialisation WriteXml and LongLiteralLines
  * share, so the two can never drift apart: the XML declaration,
- * the optional "used as an aid" comment (Bug 505), the <rfc>
- * element, and a trailing newline. The caller runs
- * UpdateWriteDefaults first, as WriteXml does, so the defaults
- * (the <date>, the <rfc> attributes) are already in force and the
- * text matches the file that will be written line for line.
- * @param Rfc The <rfc> root element.
+ * the optional "used as an aid" comment (Bug 505), the
+ * document-level content the editor keeps (Bug 559: a document
+ * type declaration, comments, and processing instructions
+ * outside <rfc>, written back in place in their original order
+ * relative to the root), the <rfc> element, and a trailing
+ * newline. The caller runs UpdateWriteDefaults first, as
+ * WriteXml does, so the defaults (the <date>, the <rfc>
+ * attributes) are already in force and the text matches the
+ * file that will be written line for line.
+ * @param Document The document to serialise.
  * @param AddAidComment True when the aid comment goes in.
  * @return The XML text, empty when the writer could not start.
  */
-static QString DocumentXmlText(xmlNodePtr Rfc, bool AddAidComment)
+static QString DocumentXmlText(xmlDocPtr Document, bool AddAidComment)
 {
+    xmlNodePtr Rfc = (Document == nullptr)
+        ? nullptr : xmlDocGetRootElement(Document);
+    if (Rfc == nullptr) {
+        return QString();
+    }
     xmlBufferPtr Buffer = xmlBufferCreate();
     if (Buffer == nullptr) {
         return QString();
@@ -5424,7 +6173,28 @@ static QString DocumentXmlText(xmlNodePtr Rfc, bool AddAidComment)
                           .arg(QCoreApplication::applicationVersion());
         AppendToBuffer(Buffer, Aid);
     }
+    // Bug 559: the document-level content before the root, each
+    // on its own line, in its original order.
+    for (xmlNodePtr Child = Document->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child == Rfc) {
+            break;
+        }
+        if (DocumentChildIsPreserved(Child, AddAidComment)) {
+            DumpNode(Buffer, Child);
+            AppendToBuffer(Buffer, QStringLiteral("\n"));
+        }
+    }
     SerializeElementInto(Buffer, Rfc, 0);
+    // Bug 559: the document-level content after the root, each
+    // starting a new line after it, in its original order.
+    for (xmlNodePtr Child = Rfc->next; Child != nullptr;
+         Child = Child->next) {
+        if (DocumentChildIsPreserved(Child, AddAidComment)) {
+            AppendToBuffer(Buffer, QStringLiteral("\n"));
+            DumpNode(Buffer, Child);
+        }
+    }
     AppendToBuffer(Buffer, QStringLiteral("\n"));
     QString Xml = BufferText(Buffer);
     xmlBufferFree(Buffer);
@@ -5440,7 +6210,7 @@ bool DocDocument::WriteXml(const QString& Path, QString& Error,
         return false;
     }
     UpdateWriteDefaults(Rfc);
-    QString Xml = DocumentXmlText(Rfc, AddAidComment);
+    QString Xml = DocumentXmlText(_Document, AddAidComment);
     if (Xml.isEmpty()) {
         Error = QStringLiteral("The XML writer could not be started.");
         return false;
@@ -5507,7 +6277,7 @@ static QString SkippedDescription(xmlNodePtr Node, const QString& Detail)
  * @param Element The element to flatten.
  * @param Skipped Set to true when markup was dropped.
  * @param SkippedDetails Appended with one description per dropped markup.
- * @param Context Where the element sits, such as "a section <name>".
+ * @param Context Where the element sits, such as "an author's <organization>".
  */
 static void FlattenTextElement(xmlNodePtr Element, bool& Skipped,
                                QStringList& SkippedDetails,
@@ -5639,11 +6409,15 @@ static bool NoteNodeIsEmpty(xmlNodePtr Note)
 /**
  * @brief The structural pass over a freshly parsed tree.
  *
- * A document type declaration, markup other than a line break
- * inside a title, markup inside a section or reference-list
- * name, an organization, or an email, and stray text outside
- * elements at the <rfc> level cannot be kept; those set
- * Skipped. A section's title attribute becomes a <name> child.
+ * Markup other than a line break inside a title, markup inside
+ * an organization or an email, and stray text outside elements
+ * at the <rfc> level cannot be kept; those set Skipped. A
+ * document type declaration, a comment, and a processing
+ * instruction outside <rfc> ARE kept (Bug 559): they are valid
+ * content, and the save writes them back in place. Markup
+ * inside a section or reference-list <name> IS kept (Bug 560):
+ * it is valid per the v3 schema, and the editor preserves it.
+ * A section's title attribute becomes a <name> child.
  * Whitespace-only text inside a src-only <sourcecode> is
  * dropped. Empty notes in the front are dropped on load.
  * @param Document The parsed document.
@@ -5656,43 +6430,23 @@ static void ApplyStructuralPass(xmlDocPtr Document, bool& Skipped,
     if (Document == nullptr) {
         return;
     }
-    if (Document->intSubset != nullptr || Document->extSubset != nullptr) {
-        Skipped = true;
-        SkippedDetails.append(
-            QStringLiteral("a document type declaration (<!DOCTYPE ...>)"));
-    }
     xmlNodePtr Root = xmlDocGetRootElement(Document);
     for (xmlNodePtr Child = Document->children; Child != nullptr;
          Child = Child->next) {
         if (Child == Root) {
             continue;
         }
-        if (IsCommentKind(Child)) {
-            // Bug 521: the tool's own "used as an aid" comment
-            // is written back on save (Bug 505, Bug 522), so it
-            // is not content the save will drop. Do not count
-            // it as skipped.
-            QString Comment;
-            if (Child->content != nullptr) {
-                Comment = TextFromXmlChars(
-                    reinterpret_cast<const xmlChar*>(Child->content));
-            }
-            if (!Comment.contains(
-                    QStringLiteral("InternetDraftEditor"))) {
-                Skipped = true;
-                SkippedDetails.append(SkippedDescription(
-                    Child, QStringLiteral("a comment outside the <rfc> element")));
-            }
-        } else if (IsPiKind(Child) || IsEntityRefKind(Child)) {
+        // Bug 559: a document type declaration, a comment, and a
+        // processing instruction outside <rfc> are kept and
+        // written back on save (DocumentXmlText), so they are not
+        // skipped. Only an entity reference and non-whitespace
+        // text outside <rfc> are still dropped: neither is
+        // well-formed XML there, so neither can occur in a file
+        // the editor can open, and these branches are defensive.
+        if (IsEntityRefKind(Child)) {
             Skipped = true;
             SkippedDetails.append(SkippedDescription(
-                Child, IsPiKind(Child)
-                    ? QStringLiteral("a processing instruction outside the <rfc> element")
-                    : QStringLiteral("an entity reference outside the <rfc> element")));
-        } else if (Child->type == XML_DTD_NODE) {
-            Skipped = true;
-            SkippedDetails.append(
-                QStringLiteral("a document type declaration (<!DOCTYPE ...>)"));
+                Child, QStringLiteral("an entity reference outside the <rfc> element")));
         } else if ((IsTextKind(Child) || IsCdataKind(Child)) &&
                    !DocDocument::IsWhitespaceText(Child)) {
             Skipped = true;
@@ -5730,15 +6484,13 @@ static void ApplyStructuralPass(xmlDocPtr Document, bool& Skipped,
             NormalizeTitleElement(Node, Skipped, SkippedDetails);
             return;
         }
-        if (Name == QLatin1String("name") &&
-            (ParentName == QLatin1String("section") ||
-             ParentName == QLatin1String("references"))) {
-            QString Context = (ParentName == QLatin1String("section"))
-                ? QStringLiteral("a section <name>")
-                : QStringLiteral("a reference-list <name>");
-            FlattenTextElement(Node, Skipped, SkippedDetails, Context);
-            return;
-        }
+        // Bug 560: a section or reference-list <name> is NOT
+        // flattened. Its inline markup is valid per the v3
+        // schema and the editor keeps it: the outline and the
+        // title field show the plain text, the inline pop-up
+        // edits the runs in place, and the save writes the
+        // <name> back as it stands. There is deliberately no
+        // FlattenTextElement call here.
         if (Name == QLatin1String("organization") &&
             ParentName == QLatin1String("author")) {
             FlattenTextElement(Node, Skipped, SkippedDetails,

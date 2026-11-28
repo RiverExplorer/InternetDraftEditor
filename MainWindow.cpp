@@ -52,10 +52,12 @@
 #include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTextCursor>
 #include <QTextStream>
@@ -197,8 +199,10 @@ static bool NodeHasAttributesOtherThan(xmlNodePtr Node, const QStringList& Kept)
  * @brief True when a node holds a child outside the modeled set.
  *
  * Element children outside the set count, as do non-whitespace
- * text children and comment children: the reader kept all of
- * those as preserved content.
+ * text children. Comment children do not count: comments are
+ * covered by the comments and processing instructions dialog
+ * (Bugs 564/566). Processing instruction children never
+ * counted here.
  * @param Node The node to check (borrowed).
  * @param Kept The child element names that are modeled.
  * @return True when a child outside the set exists.
@@ -222,11 +226,32 @@ static bool NodeHasChildrenOtherThan(xmlNodePtr Node, const QStringList& Kept)
             if (!DocDocument::IsWhitespaceText(Child)) {
                 return true;
             }
-        } else if (Child->type == XML_COMMENT_NODE) {
-            return true;
         }
     }
     return false;
+}
+
+/**
+ * @brief Counts preserved body nodes that are not covered by
+ *        the comments and processing instructions dialog.
+ *
+ * Bugs 564/566: a processing instruction in a body is listed
+ * in that dialog, so it is kept on save but no longer lights
+ * the preserved-content label on the page. (Body comments
+ * never reach this list: the body editor shows them.)
+ * @param Preserved The preserved body nodes (borrowed).
+ * @return How many are not covered by the dialog.
+ */
+static int PreservedBodyBlockCount(const QVector<DocPreservedItem>& Preserved)
+{
+    int Count = 0;
+    for (const DocPreservedItem& Item : Preserved) {
+        if (Item.Node != nullptr && Item.Node->type == XML_PI_NODE) {
+            continue;
+        }
+        ++Count;
+    }
+    return Count;
 }
 
 /**
@@ -234,26 +259,34 @@ static bool NodeHasChildrenOtherThan(xmlNodePtr Node, const QStringList& Kept)
  *        does not model.
  *
  * The title attribute is modeled (it is the title when no
- * <name> child exists); every other attribute is preserved.
+ * <name> child exists), as are the anchor, numbered, toc,
+ * and removeInRFC attributes (Bug 562). Every other attribute
+ * is preserved.
  * @param Section The section node (borrowed).
  * @return True when a preserved attribute exists.
  */
 static bool SectionHasPreservedAttributes(xmlNodePtr Section)
 {
-    return NodeHasAttributesOtherThan(Section, QStringList{"title"});
+    return NodeHasAttributesOtherThan(Section, QStringList{
+        "title", "anchor", "numbered", "toc", "removeInRFC"});
 }
 
 /**
  * @brief True when a note node holds content the editor does not
- *        model: preserved body nodes, or attributes other than
- *        removeInRFC.
+ *        model: preserved body nodes other than processing
+ *        instructions (those are covered by the comments and
+ *        processing instructions dialog, Bugs 564/566), or
+ *        attributes other than removeInRFC.
  * @param Note The note node (borrowed).
  * @return True when preserved content exists.
  */
 static bool NoteHasPreservedContent(xmlNodePtr Note)
 {
-    if (!DocDocument::PreservedBodyNodes(Note).isEmpty()) {
-        return true;
+    for (const DocPreservedItem& Item :
+         DocDocument::PreservedBodyNodes(Note)) {
+        if (Item.Node == nullptr || Item.Node->type != XML_PI_NODE) {
+            return true;
+        }
     }
     return NodeHasAttributesOtherThan(Note, QStringList{"removeInRFC"});
 }
@@ -262,7 +295,7 @@ static bool NoteHasPreservedContent(xmlNodePtr Note)
  * @brief True when the front matter holds content the editor does
  *        not model: a child outside the modeled set (title,
  *        seriesInfo, author, date, area, workgroup, keyword,
- *        abstract, note).
+ *        abstract, note, boilerplate).
  * @param Front The front node (borrowed).
  * @return True when preserved content exists.
  */
@@ -270,17 +303,20 @@ static bool FrontHasPreservedContent(xmlNodePtr Front)
 {
     return NodeHasChildrenOtherThan(Front, QStringList{
         "title", "seriesInfo", "author", "date", "area",
-        "workgroup", "keyword", "abstract", "note"});
+        "workgroup", "keyword", "abstract", "note",
+        "boilerplate"});
 }
 
 /**
  * @brief True when a reference entry holds preserved content.
  *
  * Attributes other than anchor and target, children other than
- * stream and front, front children outside the modeled set
- * (title, seriesInfo, author, date), date attributes outside
- * day, month, and year, series info attributes outside name
- * and value, and authors holding preserved content all count.
+ * stream, front, seriesInfo, annotation, and refcontent,
+ * front children outside the modeled set (title, seriesInfo,
+ * author, date), date attributes outside day, month, and
+ * year, series info attributes outside name and value (in
+ * <front> and directly under the entry, Bug 567), and
+ * authors holding preserved content all count.
  * @param Entry The reference entry node (borrowed).
  * @return True when preserved content exists.
  */
@@ -290,6 +326,7 @@ static bool ReferenceEntryHasPreservedContent(xmlNodePtr Entry)
         return true;
     }
     if (NodeHasChildrenOtherThan(Entry, QStringList{"stream", "front",
+                                                    "seriesInfo",
                                                     "annotation",
                                                     "refcontent"})) {
         return true;
@@ -307,6 +344,14 @@ static bool ReferenceEntryHasPreservedContent(xmlNodePtr Entry)
         return true;
     }
     for (xmlNodePtr Series : DocDocument::ChildElements(Front, "seriesInfo")) {
+        if (NodeHasAttributesOtherThan(Series, QStringList{"name", "value"})) {
+            return true;
+        }
+    }
+    // Bug 567: a seriesInfo directly under the entry is read by
+    // the form, so only one carrying an attribute outside
+    // {name, value} still counts as preserved.
+    for (xmlNodePtr Series : DocDocument::ChildElements(Entry, "seriesInfo")) {
         if (NodeHasAttributesOtherThan(Series, QStringList{"name", "value"})) {
             return true;
         }
@@ -411,23 +456,39 @@ static bool IsBackPath(const QString& Path)
 }
 
 /**
+ * @brief True when a path names a boilerplate section.
+ *
+ * A boilerplate path carries a "boilerplate:" prefix,
+ * mirroring the "back:" prefix for appendix paths (Bug 565).
+ * @param Path The section path.
+ * @return True for a boilerplate path.
+ */
+static bool IsBoilerplatePath(const QString& Path)
+{
+    return Path.startsWith(QStringLiteral("boilerplate:"));
+}
+
+/**
  * @brief True when a path names a top-level section of the middle.
  *
  * Only those lock as required sections (Bug 422): a top-level
- * appendix never locks, whatever its title.
+ * appendix never locks, whatever its title, and neither does
+ * a boilerplate section (Bug 565).
  * @param Path The section path.
  * @return True for a top-level middle section.
  */
 static bool IsMiddleTopLevel(const QString& Path)
 {
-    return !IsBackPath(Path) && !Path.contains(QLatin1Char('.'));
+    return !IsBackPath(Path) && !IsBoilerplatePath(Path) &&
+           !Path.contains(QLatin1Char('.'));
 }
 
 /**
  * @brief The path prefix for a section landing in the same list as
  *        the section at a path: "back:" for a top-level appendix,
- *        "" for a top-level middle section, or the parent path
- *        plus "." for a subsection.
+ *        "boilerplate:" for a top-level boilerplate section
+ *        (Bug 565), "" for a top-level middle section, or the
+ *        parent path plus "." for a subsection.
  * @param Path The section path.
  * @return The list prefix.
  */
@@ -440,6 +501,9 @@ static QString ParentListPrefix(const QString& Path)
     if (IsBackPath(Path)) {
         return QStringLiteral("back:");
     }
+    if (IsBoilerplatePath(Path)) {
+        return QStringLiteral("boilerplate:");
+    }
     return QString();
 }
 
@@ -449,8 +513,9 @@ static QString ParentListPrefix(const QString& Path)
  * The siblings are the parent's child sections, or the
  * top-level sections for a top-level path, from
  * DocDocument::ChildSectionNodes plus index arithmetic. A path
- * starting with "back:" walks the appendix sections instead of
- * the middle ones (Bug 513).
+ * starting with "back:" walks the appendix sections instead
+ * of the middle ones (Bug 513); a path starting with
+ * "boilerplate:" walks the boilerplate sections (Bug 565).
  * @param Document The document to search.
  * @param Path The dot-separated path of the section.
  * @param Siblings Set to the sibling section nodes (borrowed).
@@ -466,9 +531,13 @@ static bool SectionSiblings(const DocDocument& Document, const QString& Path,
     }
     QString Work = Path;
     bool Back = false;
+    bool Boilerplate = false;
     if (IsBackPath(Work)) {
         Work = Work.mid(QStringLiteral("back:").size());
         Back = true;
+    } else if (IsBoilerplatePath(Work)) {
+        Work = Work.mid(QStringLiteral("boilerplate:").size());
+        Boilerplate = true;
     }
     QStringList Parts = Work.split(QLatin1Char('.'));
     bool Ok = false;
@@ -479,12 +548,16 @@ static bool SectionSiblings(const DocDocument& Document, const QString& Path,
     }
     if (Parts.size() == 1) {
         Siblings = Back ? Document.BackSectionNodes()
+                        : Boilerplate
+                        ? Document.BoilerplateSectionNodes()
                         : Document.TopSectionNodes();
     } else {
         QString ParentPath = Parts.mid(0, Parts.size() - 1)
                                  .join(QLatin1Char('.'));
         if (Back) {
             ParentPath = QStringLiteral("back:") + ParentPath;
+        } else if (Boilerplate) {
+            ParentPath = QStringLiteral("boilerplate:") + ParentPath;
         }
         xmlNodePtr Parent = Document.FindSectionNode(ParentPath);
         if (Parent == nullptr) {
@@ -813,37 +886,76 @@ static void SetReferenceDatePart(xmlNodePtr Entry, const char* Part,
 
 /**
  * @brief Returns a reference entry's series info rows, in order.
+ *
+ * Bug 567: a <seriesInfo> is read from inside <front> and
+ * from directly under <reference> (the standard v3 position,
+ * after <front>). The front rows come first, then the direct
+ * rows, matching document order. The nodes are borrowed, so
+ * an edit writes back to the place the row came from.
  * @param Entry The reference entry node (borrowed).
- * @return The <seriesInfo> nodes (borrowed), empty when the
- *         entry has no front.
+ * @return The <seriesInfo> nodes (borrowed).
  */
 static QVector<xmlNodePtr> ReferenceSeriesNodes(xmlNodePtr Entry)
 {
-    xmlNodePtr Front = DocDocument::ChildElement(Entry, "front");
-    if (Front == nullptr) {
-        return QVector<xmlNodePtr>();
+    QVector<xmlNodePtr> Series;
+    if (Entry == nullptr) {
+        return Series;
     }
-    return DocDocument::ChildElements(Front, "seriesInfo");
+    xmlNodePtr Front = DocDocument::ChildElement(Entry, "front");
+    if (Front != nullptr) {
+        Series.append(DocDocument::ChildElements(Front, "seriesInfo"));
+    }
+    Series.append(DocDocument::ChildElements(Entry, "seriesInfo"));
+    return Series;
 }
 
 /**
  * @brief Adds an empty series info row to a reference entry.
  *
- * The row goes before the front's first author or date child,
- * so it keeps its place after the title.
+ * Bug 567: the row follows the entry's existing convention.
+ * An entry that puts its series info directly under
+ * <reference> (and none inside <front>) gets its new row
+ * there, after the last direct row; any other entry gets it
+ * inside <front>, before the first author or date child, so
+ * it keeps its place after the title. A new entry gets its
+ * row inside <front>.
  * @param Entry The reference entry node.
  * @return The new row node (borrowed), or nullptr when the
  *         entry has no front to hold it.
  */
 static xmlNodePtr AddReferenceSeriesNode(xmlNodePtr Entry)
 {
-    xmlNodePtr Front = ReferenceFrontNode(Entry, true);
-    if (Front == nullptr) {
+    xmlNodePtr Front = DocDocument::ChildElement(Entry, "front");
+    bool HasFrontRows = Front != nullptr &&
+        !DocDocument::ChildElements(Front, "seriesInfo").isEmpty();
+    bool HasDirectRows =
+        !DocDocument::ChildElements(Entry, "seriesInfo").isEmpty();
+    if (HasDirectRows && !HasFrontRows) {
+        xmlNodePtr Series = xmlNewNode(nullptr, XmlChars("seriesInfo"));
+        xmlNodePtr LastDirect = nullptr;
+        for (xmlNodePtr Child = Entry->children; Child != nullptr;
+             Child = Child->next) {
+            if (Child->type == XML_ELEMENT_NODE &&
+                DocDocument::NodeNameEquals(Child, "seriesInfo")) {
+                LastDirect = Child;
+            }
+        }
+        if (LastDirect != nullptr) {
+            xmlAddNextSibling(LastDirect, Series);
+        } else if (Front != nullptr) {
+            xmlAddNextSibling(Front, Series);
+        } else {
+            xmlAddChild(Entry, Series);
+        }
+        return Series;
+    }
+    xmlNodePtr FrontNode = ReferenceFrontNode(Entry, true);
+    if (FrontNode == nullptr) {
         return nullptr;
     }
     xmlNodePtr Series = xmlNewNode(nullptr, XmlChars("seriesInfo"));
     xmlNodePtr Before = nullptr;
-    for (xmlNodePtr Child = Front->children; Child != nullptr;
+    for (xmlNodePtr Child = FrontNode->children; Child != nullptr;
          Child = Child->next) {
         if (Child->type == XML_ELEMENT_NODE &&
             (DocDocument::NodeNameEquals(Child, "author") ||
@@ -855,7 +967,7 @@ static xmlNodePtr AddReferenceSeriesNode(xmlNodePtr Entry)
     if (Before != nullptr) {
         xmlAddPrevSibling(Before, Series);
     } else {
-        xmlAddChild(Front, Series);
+        xmlAddChild(FrontNode, Series);
     }
     return Series;
 }
@@ -1044,6 +1156,9 @@ MainWindow::MainWindow(QWidget* Parent)
     , _SectionTitleEdit(nullptr)
     , _EditSectionTitleButton(nullptr)
     , _SectionAnchorEdit(nullptr)
+    , _SectionNumberedCheck(nullptr)
+    , _SectionTocCombo(nullptr)
+    , _SectionRemoveInRFC(nullptr)
     , _SectionBodyEdit(nullptr)
     , _SectionPreservedLabel(nullptr)
     , _SectionRequiredLabel(nullptr)
@@ -1103,6 +1218,23 @@ MainWindow::MainWindow(QWidget* Parent)
     , _SettingsNoteExtraLabel(nullptr)
     , _SettingsNotePreservedLabel(nullptr)
     , _SettingsPreservedLabel(nullptr)
+    , _DocumentCategoryCombo(nullptr)
+    , _DocumentIprCombo(nullptr)
+    , _DocumentSubmissionCombo(nullptr)
+    , _DocumentConsensusCheck(nullptr)
+    , _DocumentSortRefsCheck(nullptr)
+    , _DocumentSymRefsCheck(nullptr)
+    , _DocumentTocIncludeCheck(nullptr)
+    , _DocumentTocDepthSpin(nullptr)
+    , _DocumentIndexIncludeCheck(nullptr)
+    , _DocumentObsoletesEdit(nullptr)
+    , _DocumentUpdatesEdit(nullptr)
+    , _DocumentNameLabel(nullptr)
+    , _DocumentVersionLabel(nullptr)
+    , _DocumentLangLabel(nullptr)
+    , _BoilerplateLabel(nullptr)
+    , _AddBoilerplateButton(nullptr)
+    , _RemoveBoilerplateButton(nullptr)
     , _TextFormatCheck(nullptr)
     , _PdfFormatCheck(nullptr)
     , _HtmlFormatCheck(nullptr)
@@ -1164,6 +1296,15 @@ MainWindow::MainWindow(QWidget* Parent)
     SaveAsAction->setShortcut(QKeySequence::SaveAs);
     SaveAsAction->setStatusTip(tr("Save the draft under a new file name."));
     connect(SaveAsAction, &QAction::triggered, this, &MainWindow::OnSaveAs);
+
+    // Bugs 564/566: the comments and processing instructions
+    // live all over the draft, so one dialog lists them all.
+    QAction* CommentsAction =
+        _FileMenu->addAction(tr("Comments and Processing Instructions..."));
+    CommentsAction->setStatusTip(
+        tr("List the comments and processing instructions in this draft."));
+    connect(CommentsAction, &QAction::triggered,
+            this, &MainWindow::OnCommentsAndProcessingInstructions);
 
     _FileMenu->addSeparator();
 
@@ -1354,21 +1495,37 @@ MainWindow::MainWindow(QWidget* Parent)
 
     QWidget* AuthorPageWidget = new QWidget(this);
     _AuthorFullnameEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorFullnameEdit->setPlaceholderText(tr("Full name of the author"));
     _AuthorInitialsEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorInitialsEdit->setPlaceholderText(tr("Initials of the author"));
     _AuthorSurnameEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorSurnameEdit->setPlaceholderText(tr("Surname of the author"));
     _AuthorOrganizationEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorOrganizationEdit->setPlaceholderText(tr("Organization of the author"));
     _AuthorEmailEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorEmailEdit->setPlaceholderText(tr("Email address of the author"));
     _AuthorPhoneEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPhoneEdit->setPlaceholderText(tr("Phone number of the author"));
     _AuthorUriEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorUriEdit->setPlaceholderText(tr("Web address of the author"));
     _AuthorPostalStreetEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalStreetEdit->setPlaceholderText(tr("Street address"));
     _AuthorPostalCityareaEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalCityareaEdit->setPlaceholderText(tr("City area"));
     _AuthorPostalExtaddrEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalExtaddrEdit->setPlaceholderText(tr("Extended address"));
     _AuthorPostalPoboxEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalPoboxEdit->setPlaceholderText(tr("PO Box"));
     _AuthorPostalCityEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalCityEdit->setPlaceholderText(tr("City"));
     _AuthorPostalRegionEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalRegionEdit->setPlaceholderText(tr("Region"));
     _AuthorPostalCodeEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalCodeEdit->setPlaceholderText(tr("Postal code"));
     _AuthorPostalCountryEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalCountryEdit->setPlaceholderText(tr("Country"));
     _AuthorPostalSortingcodeEdit = new QLineEdit(AuthorPageWidget);
+    _AuthorPostalSortingcodeEdit->setPlaceholderText(tr("Sorting code"));
     connect(_AuthorFullnameEdit, &QLineEdit::textEdited, this, &MainWindow::OnAuthorEdited);
     connect(_AuthorInitialsEdit, &QLineEdit::textEdited, this, &MainWindow::OnAuthorEdited);
     connect(_AuthorSurnameEdit, &QLineEdit::textEdited, this, &MainWindow::OnAuthorEdited);
@@ -1408,6 +1565,7 @@ MainWindow::MainWindow(QWidget* Parent)
     StructuredPostalLayout->addRow(tr("Country:"), _AuthorPostalCountryEdit);
     StructuredPostalLayout->addRow(tr("Sorting code:"), _AuthorPostalSortingcodeEdit);
     _AuthorPostalLinesEdit = new QPlainTextEdit(AuthorPageWidget);
+    _AuthorPostalLinesEdit->setPlaceholderText(tr("One address line per line"));
     _AuthorPostalLinesEdit->setToolTip(tr("One address line per line."));
     connect(_AuthorPostalLinesEdit, &QPlainTextEdit::textChanged,
             this, &MainWindow::OnAuthorEdited);
@@ -1542,6 +1700,7 @@ MainWindow::MainWindow(QWidget* Parent)
 
     QWidget* SectionPageWidget = new QWidget(this);
     _SectionTitleEdit = new QLineEdit(SectionPageWidget);
+    _SectionTitleEdit->setPlaceholderText(tr("Title of the section"));
     _SectionTitleEdit->setToolTip(tr("The section title."));
     _SectionTitleEdit->setReadOnly(true);
     // The title holds formatted text, so the preview is
@@ -1561,8 +1720,30 @@ MainWindow::MainWindow(QWidget* Parent)
     // field), so a rename runs once on the final value rather
     // than on every keystroke.
     _SectionAnchorEdit = new QLineEdit(SectionPageWidget);
+    _SectionAnchorEdit->setPlaceholderText(tr("Section anchor for cross-references"));
     _SectionAnchorEdit->setToolTip(tr("The section anchor, used by cross-references."));
     connect(_SectionAnchorEdit, &QLineEdit::editingFinished, this, &MainWindow::OnSectionAnchorEdited);
+    // Bug 562: the section attributes the author can set,
+    // between the anchor and the body. A checked "Show a
+    // section number" is the schema default; the
+    // table-of-contents choice is Default, Include, or
+    // Exclude; the remove box writes removeInRFC="true".
+    _SectionNumberedCheck = new QCheckBox(tr("Show a section number"), SectionPageWidget);
+    _SectionNumberedCheck->setToolTip(tr("Uncheck to leave this section unnumbered."));
+    connect(_SectionNumberedCheck, &QCheckBox::toggled,
+            this, &MainWindow::OnSectionNumberedChanged);
+    _SectionTocCombo = new QComboBox(SectionPageWidget);
+    _SectionTocCombo->addItem(tr("Default"));
+    _SectionTocCombo->addItem(tr("Include"));
+    _SectionTocCombo->addItem(tr("Exclude"));
+    _SectionTocCombo->setToolTip(tr("Whether this section appears in the table of contents."));
+    connect(_SectionTocCombo,
+            static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+            this, &MainWindow::OnSectionTocChanged);
+    _SectionRemoveInRFC = new QCheckBox(tr("Remove before publishing as an RFC"), SectionPageWidget);
+    _SectionRemoveInRFC->setToolTip(tr("Check to leave this section out of the published RFC."));
+    connect(_SectionRemoveInRFC, &QCheckBox::toggled,
+            this, &MainWindow::OnSectionRemoveInRFCChanged);
     _SectionBodyEdit = new TextEditor(SectionPageWidget);
     _SectionBodyEdit->SetSpellChecker(_SpellChecker.get());
     _SectionBodyEdit->SetDocument(&_Document);
@@ -1649,6 +1830,14 @@ MainWindow::MainWindow(QWidget* Parent)
     SectionLayout->addWidget(SectionTitleWidget);
     SectionLayout->addWidget(new QLabel(tr("Anchor:"), SectionPageWidget));
     SectionLayout->addWidget(_SectionAnchorEdit);
+    SectionLayout->addWidget(_SectionNumberedCheck);
+    QWidget* SectionTocWidget = new QWidget(SectionPageWidget);
+    QHBoxLayout* SectionTocLayout = new QHBoxLayout(SectionTocWidget);
+    SectionTocLayout->setContentsMargins(0, 0, 0, 0);
+    SectionTocLayout->addWidget(new QLabel(tr("In table of contents:"), SectionTocWidget));
+    SectionTocLayout->addWidget(_SectionTocCombo, 1);
+    SectionLayout->addWidget(SectionTocWidget);
+    SectionLayout->addWidget(_SectionRemoveInRFC);
     SectionLayout->addWidget(_SectionRequiredLabel);
     SectionLayout->addWidget(new QLabel(tr("Body:"), SectionPageWidget));
     SectionLayout->addWidget(_SectionBodyEdit);
@@ -1670,6 +1859,7 @@ MainWindow::MainWindow(QWidget* Parent)
 
     QWidget* ReferenceGroupPageWidget = new QWidget(this);
     _ReferenceGroupNameEdit = new QLineEdit(ReferenceGroupPageWidget);
+    _ReferenceGroupNameEdit->setPlaceholderText(tr("Name of the reference list"));
     _ReferenceGroupNameEdit->setToolTip(tr("The list name, such as Normative References."));
     _ReferenceGroupNameEdit->setReadOnly(true);
     // The list name holds formatted text, so the preview is
@@ -1784,21 +1974,27 @@ MainWindow::MainWindow(QWidget* Parent)
 
     QWidget* ReferenceEntryPageWidget = new QWidget(this);
     _ReferenceAnchorEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAnchorEdit->setPlaceholderText(tr("Short identifier for citations"));
     _ReferenceAnchorEdit->setToolTip(tr("The anchor that cites this reference."));
     connect(_ReferenceAnchorEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceEntryEdited);
     _ReferenceTargetEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceTargetEdit->setPlaceholderText(tr("Web address (URL) where the reference can be found"));
     _ReferenceTargetEdit->setToolTip(tr("The web address of the reference."));
     connect(_ReferenceTargetEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceEntryEdited);
     _ReferenceTitleEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceTitleEdit->setPlaceholderText(tr("Title of the reference as shown in the list"));
     _ReferenceTitleEdit->setToolTip(tr("The title of the referenced work."));
     connect(_ReferenceTitleEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceEntryEdited);
     _ReferenceDateDayEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceDateDayEdit->setPlaceholderText(tr("Day of publication"));
     _ReferenceDateDayEdit->setToolTip(tr("The day of publication, when known."));
     connect(_ReferenceDateDayEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceEntryEdited);
     _ReferenceDateMonthEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceDateMonthEdit->setPlaceholderText(tr("Month of publication"));
     _ReferenceDateMonthEdit->setToolTip(tr("The month of publication, which may be vague."));
     connect(_ReferenceDateMonthEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceEntryEdited);
     _ReferenceDateYearEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceDateYearEdit->setPlaceholderText(tr("Year of publication"));
     _ReferenceDateYearEdit->setToolTip(tr("The year of publication, which may be vague or a range."));
     connect(_ReferenceDateYearEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceEntryEdited);
     _ReferenceStreamCombo = new QComboBox(ReferenceEntryPageWidget);
@@ -1835,6 +2031,7 @@ MainWindow::MainWindow(QWidget* Parent)
     SeriesButtons->addStretch(1);
     SeriesLayout->addLayout(SeriesButtons);
     _ReferenceAnnotationEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAnnotationEdit->setPlaceholderText(tr("Extra prose shown after this reference entry"));
     _ReferenceAnnotationEdit->setToolTip(tr("Extra prose shown after this reference entry."));
     _ReferenceAnnotationEdit->setReadOnly(true);
     // The annotation holds formatted text, so the preview is
@@ -1849,6 +2046,7 @@ MainWindow::MainWindow(QWidget* Parent)
     ReferenceAnnotationLayout->addWidget(_ReferenceAnnotationEdit, 1);
     ReferenceAnnotationLayout->addWidget(EditAnnotationButton);
     _ReferenceRefContentEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceRefContentEdit->setPlaceholderText(tr("Extra content shown with this reference entry"));
     _ReferenceRefContentEdit->setToolTip(tr("Extra content shown with this reference entry."));
     _ReferenceRefContentEdit->setReadOnly(true);
     // The refcontent holds formatted text, so the preview is
@@ -1895,24 +2093,31 @@ MainWindow::MainWindow(QWidget* Parent)
     connect(_ReferenceAuthorList, &QListWidget::currentRowChanged,
             this, &MainWindow::OnReferenceAuthorSelected);
     _ReferenceAuthorFullnameEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAuthorFullnameEdit->setPlaceholderText(tr("Full name of the author"));
     _ReferenceAuthorFullnameEdit->setToolTip(tr("The full name of the selected author."));
     connect(_ReferenceAuthorFullnameEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceAuthorEdited);
     _ReferenceAuthorInitialsEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAuthorInitialsEdit->setPlaceholderText(tr("Initials of the author"));
     _ReferenceAuthorInitialsEdit->setToolTip(tr("The initials of the selected author."));
     connect(_ReferenceAuthorInitialsEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceAuthorEdited);
     _ReferenceAuthorSurnameEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAuthorSurnameEdit->setPlaceholderText(tr("Surname of the author"));
     _ReferenceAuthorSurnameEdit->setToolTip(tr("The surname of the selected author."));
     connect(_ReferenceAuthorSurnameEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceAuthorEdited);
     _ReferenceAuthorOrganizationEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAuthorOrganizationEdit->setPlaceholderText(tr("Organization of the author"));
     _ReferenceAuthorOrganizationEdit->setToolTip(tr("The organization of the selected author."));
     connect(_ReferenceAuthorOrganizationEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceAuthorEdited);
     _ReferenceAuthorEmailEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAuthorEmailEdit->setPlaceholderText(tr("Email address of the author"));
     _ReferenceAuthorEmailEdit->setToolTip(tr("The email address of the selected author."));
     connect(_ReferenceAuthorEmailEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceAuthorEdited);
     _ReferenceAuthorPhoneEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAuthorPhoneEdit->setPlaceholderText(tr("Phone number of the author"));
     _ReferenceAuthorPhoneEdit->setToolTip(tr("The phone number of the selected author."));
     connect(_ReferenceAuthorPhoneEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceAuthorEdited);
     _ReferenceAuthorUriEdit = new QLineEdit(ReferenceEntryPageWidget);
+    _ReferenceAuthorUriEdit->setPlaceholderText(tr("Web address of the author"));
     _ReferenceAuthorUriEdit->setToolTip(tr("The web address of the selected author."));
     connect(_ReferenceAuthorUriEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceAuthorEdited);
     _ReferenceAuthorRadio = new QRadioButton(tr("Author"), ReferenceEntryPageWidget);
@@ -1981,12 +2186,15 @@ MainWindow::MainWindow(QWidget* Parent)
     // the outline under the group.
     QWidget* ReferenceGroupEntryPageWidget = new QWidget(this);
     _ReferenceGroupAnchorEdit = new QLineEdit(ReferenceGroupEntryPageWidget);
+    _ReferenceGroupAnchorEdit->setPlaceholderText(tr("Anchor that cites this reference group"));
     _ReferenceGroupAnchorEdit->setToolTip(tr("The anchor that cites this reference group."));
     connect(_ReferenceGroupAnchorEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceGroupEntryEdited);
     _ReferenceGroupTargetEdit = new QLineEdit(ReferenceGroupEntryPageWidget);
+    _ReferenceGroupTargetEdit->setPlaceholderText(tr("Web address (URL) where the reference group can be found"));
     _ReferenceGroupTargetEdit->setToolTip(tr("The web address of the reference group."));
     connect(_ReferenceGroupTargetEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceGroupEntryEdited);
     _ReferenceGroupDerivedAnchorEdit = new QLineEdit(ReferenceGroupEntryPageWidget);
+    _ReferenceGroupDerivedAnchorEdit->setPlaceholderText(tr("Anchor derived from the target"));
     _ReferenceGroupDerivedAnchorEdit->setToolTip(tr("The anchor derived from the target."));
     connect(_ReferenceGroupDerivedAnchorEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceGroupEntryEdited);
     QPushButton* AddGroupEntryButton = new QPushButton(tr("Add Entry"), ReferenceGroupEntryPageWidget);
@@ -2024,15 +2232,18 @@ MainWindow::MainWindow(QWidget* Parent)
     // note (Bugs 332-359).
     QWidget* SettingsPageWidget = new QWidget(this);
     _SettingsTitleEdit = new QLineEdit(SettingsPageWidget);
+    _SettingsTitleEdit->setPlaceholderText(tr("Title of the draft"));
     _SettingsTitleEdit->setToolTip(tr("The draft title."));
     connect(_SettingsTitleEdit, &QLineEdit::textEdited,
             this, &MainWindow::OnSettingsTitleEdited);
     _SettingsTitleAbbrevEdit = new QLineEdit(SettingsPageWidget);
+    _SettingsTitleAbbrevEdit->setPlaceholderText(tr("Abbreviated title, at most 40 characters"));
     _SettingsTitleAbbrevEdit->setToolTip(tr("The abbreviated title, shown in page headers. At most 40 characters, and required."));
     _SettingsTitleAbbrevEdit->setMaxLength(40);
     connect(_SettingsTitleAbbrevEdit, &QLineEdit::textEdited,
             this, &MainWindow::OnSettingsTitleDetailsEdited);
     _SettingsTitleAsciiEdit = new QLineEdit(SettingsPageWidget);
+    _SettingsTitleAsciiEdit->setPlaceholderText(tr("ASCII form of the title"));
     _SettingsTitleAsciiEdit->setToolTip(tr("The ASCII form of the title, for non-ASCII titles."));
     connect(_SettingsTitleAsciiEdit, &QLineEdit::textEdited,
             this, &MainWindow::OnSettingsTitleDetailsEdited);
@@ -2060,14 +2271,17 @@ MainWindow::MainWindow(QWidget* Parent)
         SettingsPageWidget);
     _SettingsSeriesNoteLabel->setWordWrap(true);
     _SettingsAreasEdit = new QPlainTextEdit(SettingsPageWidget);
+    _SettingsAreasEdit->setPlaceholderText(tr("One area per line"));
     _SettingsAreasEdit->setToolTip(tr("One area per line."));
     connect(_SettingsAreasEdit, &QPlainTextEdit::textChanged,
             this, &MainWindow::OnSettingsListsEdited);
     _SettingsWorkgroupsEdit = new QPlainTextEdit(SettingsPageWidget);
+    _SettingsWorkgroupsEdit->setPlaceholderText(tr("One workgroup per line"));
     _SettingsWorkgroupsEdit->setToolTip(tr("One workgroup per line."));
     connect(_SettingsWorkgroupsEdit, &QPlainTextEdit::textChanged,
             this, &MainWindow::OnSettingsListsEdited);
     _SettingsKeywordsEdit = new QPlainTextEdit(SettingsPageWidget);
+    _SettingsKeywordsEdit->setPlaceholderText(tr("One keyword per line"));
     _SettingsKeywordsEdit->setToolTip(tr("One keyword per line."));
     connect(_SettingsKeywordsEdit, &QPlainTextEdit::textChanged,
             this, &MainWindow::OnSettingsListsEdited);
@@ -2080,6 +2294,7 @@ MainWindow::MainWindow(QWidget* Parent)
     _SettingsKeywordsEdit->setMaximumHeight(ListEditHeight);
     _SettingsNoteGroup = new QGroupBox(tr("Note"), SettingsPageWidget);
     _SettingsNoteNameEdit = new QLineEdit(_SettingsNoteGroup);
+    _SettingsNoteNameEdit->setPlaceholderText(tr("Name of the note"));
     _SettingsNoteNameEdit->setToolTip(tr("The note's name, shown above it."));
     _SettingsNoteNameEdit->setReadOnly(true);
     // The note name holds formatted text, so the preview is
@@ -2189,8 +2404,213 @@ MainWindow::MainWindow(QWidget* Parent)
     _SettingsAddNoteButton->setToolTip(tr("Add a note to the front matter."));
     connect(_SettingsAddNoteButton, &QPushButton::clicked,
             this, &MainWindow::OnAddNote);
+    // Bug 565: the boilerplate is a single <boilerplate> under
+    // <front>, edited through its sections in the outline.
+    // This row shows whether one is present and adds or
+    // removes it.
+    _BoilerplateLabel = new QLabel(SettingsPageWidget);
+    _BoilerplateLabel->setWordWrap(true);
+    _AddBoilerplateButton = new QPushButton(tr("Add Boilerplate"), SettingsPageWidget);
+    _AddBoilerplateButton->setToolTip(tr("Add a boilerplate to the front matter."));
+    connect(_AddBoilerplateButton, &QPushButton::clicked,
+            this, &MainWindow::OnAddBoilerplate);
+    _RemoveBoilerplateButton = new QPushButton(tr("Remove Boilerplate"), SettingsPageWidget);
+    _RemoveBoilerplateButton->setToolTip(tr("Remove the boilerplate from the front matter."));
+    connect(_RemoveBoilerplateButton, &QPushButton::clicked,
+            this, &MainWindow::OnRemoveBoilerplate);
+    QHBoxLayout* BoilerplateButtons = new QHBoxLayout();
+    BoilerplateButtons->addWidget(_AddBoilerplateButton);
+    BoilerplateButtons->addWidget(_RemoveBoilerplateButton);
+    BoilerplateButtons->addStretch(1);
     _SettingsPreservedLabel = new QLabel(SettingsPageWidget);
     _SettingsPreservedLabel->setWordWrap(true);
+    // Bug 563: the <rfc> attributes the author can set, in a
+    // "Document" group at the top of the Settings page. A
+    // value equal to the schema default removes the attribute
+    // on edit, so the file keeps its defaults; the draft
+    // name, version, and language are shown read-only (they
+    // are set by the template and the tools, not typed here).
+    _DocumentNameLabel = new QLabel(SettingsPageWidget);
+    _DocumentCategoryCombo = new QComboBox(SettingsPageWidget);
+    _DocumentCategoryCombo->addItems(QStringList{
+        QStringLiteral("std"), QStringLiteral("bcp"),
+        QStringLiteral("exp"), QStringLiteral("info"),
+        QStringLiteral("historic")});
+    _DocumentCategoryCombo->setToolTip(tr("The category of this draft."));
+    connect(_DocumentCategoryCombo,
+            static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+            this, [this](int) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                DocDocument::SetNodeAttribute(Rfc, "category",
+                    _DocumentCategoryCombo->currentText());
+                SetModified(true);
+                // The consensus default follows the category
+                // (Standards Track drafts carry consensus), so
+                // refresh its box.
+                RefreshDocumentConsensusCheck();
+            });
+    _DocumentIprCombo = new QComboBox(SettingsPageWidget);
+    _DocumentIprCombo->addItems(QStringList{
+        QStringLiteral("trust200902"),
+        QStringLiteral("noModificationTrust200902"),
+        QStringLiteral("noDerivativesTrust200902"),
+        QStringLiteral("pre5378Trust200902")});
+    _DocumentIprCombo->setEditable(true);
+    _DocumentIprCombo->setToolTip(tr("The intellectual property rights statement."));
+    connect(_DocumentIprCombo, &QComboBox::currentTextChanged,
+            this, [this](const QString& Text) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                DocDocument::SetNodeAttribute(Rfc, "ipr", Text.trimmed());
+                SetModified(true);
+            });
+    _DocumentSubmissionCombo = new QComboBox(SettingsPageWidget);
+    _DocumentSubmissionCombo->addItems(QStringList{
+        QStringLiteral("IETF"), QStringLiteral("IAB"),
+        QStringLiteral("IRTF"), QStringLiteral("independent"),
+        QStringLiteral("editorial")});
+    _DocumentSubmissionCombo->setToolTip(tr("Who this draft is submitted to."));
+    connect(_DocumentSubmissionCombo,
+            static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+            this, [this](int) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                DocDocument::SetNodeAttribute(Rfc, "submissionType",
+                    _DocumentSubmissionCombo->currentText());
+                SetModified(true);
+            });
+    _DocumentConsensusCheck = new QCheckBox(
+        tr("IETF consensus (Standards Track)"), SettingsPageWidget);
+    _DocumentConsensusCheck->setToolTip(
+        tr("Whether this draft is the product of IETF consensus."));
+    connect(_DocumentConsensusCheck, &QCheckBox::toggled,
+            this, &MainWindow::OnDocumentConsensusChanged);
+    _DocumentSortRefsCheck = new QCheckBox(
+        tr("Sort references alphabetically"), SettingsPageWidget);
+    _DocumentSortRefsCheck->setToolTip(tr("List the references in alphabetical order."));
+    connect(_DocumentSortRefsCheck, &QCheckBox::toggled,
+            this, [this](bool Checked) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                // sortRefs defaults to false, so an unchecked
+                // box removes the attribute.
+                DocDocument::SetNodeAttribute(Rfc, "sortRefs",
+                    Checked ? QStringLiteral("true") : QString());
+                SetModified(true);
+            });
+    _DocumentSymRefsCheck = new QCheckBox(
+        tr("Use symbolic reference names"), SettingsPageWidget);
+    _DocumentSymRefsCheck->setToolTip(
+        tr("Cite references by a short name, such as [RFC2119], instead of a number."));
+    connect(_DocumentSymRefsCheck, &QCheckBox::toggled,
+            this, [this](bool Checked) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                // symRefs defaults to true, so a checked box
+                // removes the attribute.
+                DocDocument::SetNodeAttribute(Rfc, "symRefs",
+                    Checked ? QString() : QStringLiteral("false"));
+                SetModified(true);
+            });
+    _DocumentTocIncludeCheck = new QCheckBox(
+        tr("Include a table of contents"), SettingsPageWidget);
+    _DocumentTocIncludeCheck->setToolTip(tr("Whether the draft has a table of contents."));
+    connect(_DocumentTocIncludeCheck, &QCheckBox::toggled,
+            this, [this](bool Checked) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                // tocInclude defaults to true, so a checked box
+                // removes the attribute.
+                DocDocument::SetNodeAttribute(Rfc, "tocInclude",
+                    Checked ? QString() : QStringLiteral("false"));
+                SetModified(true);
+            });
+    _DocumentTocDepthSpin = new QSpinBox(SettingsPageWidget);
+    _DocumentTocDepthSpin->setRange(1, 6);
+    _DocumentTocDepthSpin->setToolTip(tr("How deep the table of contents goes."));
+    connect(_DocumentTocDepthSpin,
+            static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),
+            this, [this](int Value) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                // tocDepth defaults to 3, so 3 removes the
+                // attribute.
+                DocDocument::SetNodeAttribute(Rfc, "tocDepth",
+                    Value == 3 ? QString() : QString::number(Value));
+                SetModified(true);
+            });
+    _DocumentIndexIncludeCheck = new QCheckBox(
+        tr("Include an index"), SettingsPageWidget);
+    _DocumentIndexIncludeCheck->setToolTip(tr("Whether the draft has an index."));
+    connect(_DocumentIndexIncludeCheck, &QCheckBox::toggled,
+            this, [this](bool Checked) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                // indexInclude defaults to true, so a checked
+                // box removes the attribute.
+                DocDocument::SetNodeAttribute(Rfc, "indexInclude",
+                    Checked ? QString() : QStringLiteral("false"));
+                SetModified(true);
+            });
+    _DocumentObsoletesEdit = new QLineEdit(SettingsPageWidget);
+    _DocumentObsoletesEdit->setPlaceholderText(tr("RFC number this draft obsoletes"));
+    _DocumentObsoletesEdit->setToolTip(tr("The RFC number this draft obsoletes, if any."));
+    connect(_DocumentObsoletesEdit, &QLineEdit::textEdited,
+            this, [this](const QString& Text) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                DocDocument::SetNodeAttribute(Rfc, "obsoletes", Text.trimmed());
+                SetModified(true);
+            });
+    _DocumentUpdatesEdit = new QLineEdit(SettingsPageWidget);
+    _DocumentUpdatesEdit->setPlaceholderText(tr("RFC number this draft updates"));
+    _DocumentUpdatesEdit->setToolTip(tr("The RFC number this draft updates, if any."));
+    connect(_DocumentUpdatesEdit, &QLineEdit::textEdited,
+            this, [this](const QString& Text) {
+                xmlNodePtr Rfc = _Document.RfcNode();
+                if (Rfc == nullptr) {
+                    return;
+                }
+                DocDocument::SetNodeAttribute(Rfc, "updates", Text.trimmed());
+                SetModified(true);
+            });
+    _DocumentVersionLabel = new QLabel(SettingsPageWidget);
+    _DocumentLangLabel = new QLabel(SettingsPageWidget);
+    QGroupBox* DocumentGroup = new QGroupBox(tr("Document"), SettingsPageWidget);
+    QFormLayout* DocumentLayout = new QFormLayout(DocumentGroup);
+    DocumentLayout->addRow(tr("Draft name:"), _DocumentNameLabel);
+    DocumentLayout->addRow(tr("Category:"), _DocumentCategoryCombo);
+    DocumentLayout->addRow(tr("IPR:"), _DocumentIprCombo);
+    DocumentLayout->addRow(tr("Submission:"), _DocumentSubmissionCombo);
+    DocumentLayout->addRow(_DocumentConsensusCheck);
+    DocumentLayout->addRow(_DocumentSortRefsCheck);
+    DocumentLayout->addRow(_DocumentSymRefsCheck);
+    DocumentLayout->addRow(_DocumentTocIncludeCheck);
+    DocumentLayout->addRow(tr("Table of contents depth:"), _DocumentTocDepthSpin);
+    DocumentLayout->addRow(_DocumentIndexIncludeCheck);
+    DocumentLayout->addRow(tr("Obsoletes:"), _DocumentObsoletesEdit);
+    DocumentLayout->addRow(tr("Updates:"), _DocumentUpdatesEdit);
+    DocumentLayout->addRow(tr("Version:"), _DocumentVersionLabel);
+    DocumentLayout->addRow(tr("Language:"), _DocumentLangLabel);
     QFormLayout* SettingsTitleLayout = new QFormLayout();
     SettingsTitleLayout->addRow(tr("Title:"), _SettingsTitleEdit);
     SettingsTitleLayout->addRow(tr("Abbreviated title:"), _SettingsTitleAbbrevEdit);
@@ -2200,6 +2620,7 @@ MainWindow::MainWindow(QWidget* Parent)
     SettingsSeriesButtons->addWidget(RemoveDocumentSeriesButton);
     SettingsSeriesButtons->addStretch(1);
     QVBoxLayout* SettingsLayout = new QVBoxLayout(SettingsPageWidget);
+    SettingsLayout->addWidget(DocumentGroup);
     SettingsLayout->addLayout(SettingsTitleLayout);
     SettingsLayout->addWidget(_SettingsTitleBreaksLabel);
     SettingsLayout->addWidget(new QLabel(tr("Series info:"), SettingsPageWidget));
@@ -2214,6 +2635,9 @@ MainWindow::MainWindow(QWidget* Parent)
     SettingsLayout->addWidget(_SettingsKeywordsEdit);
     SettingsLayout->addWidget(_SettingsNoteGroup);
     SettingsLayout->addWidget(_SettingsAddNoteButton, 0, Qt::AlignLeft);
+    SettingsLayout->addWidget(new QLabel(tr("Boilerplate:"), SettingsPageWidget));
+    SettingsLayout->addWidget(_BoilerplateLabel);
+    SettingsLayout->addLayout(BoilerplateButtons);
     SettingsLayout->addWidget(_SettingsPreservedLabel);
     SettingsLayout->addStretch(1);
     _Details->addWidget(SettingsPageWidget);
@@ -2398,12 +2822,24 @@ void MainWindow::OpenDraftFile(const QString& Path)
     RebuildOutline();
     statusBar()->showMessage(tr("Opened %1.").arg(Path));
     QStringList Notes;
-    if (_Document.HasPreservedContent()) {
-        Notes.append(tr("This file holds content this version does not edit yet "
-                        "(the generated boilerplate, the table of contents, "
-                        "or other details, for example). That content is kept "
-                        "and will be written back when you save, but it is "
-                        "not shown here."));
+    QStringList Preserved = _Document.PreservedContentDescriptions();
+    if (!Preserved.isEmpty()) {
+        // Bug 561: name the actual preserved content, so the user can
+        // see what the file holds, instead of generic examples. The
+        // list is capped so a file with much preserved content does
+        // not make an unreadable dialog; the count says how many more
+        // there are. (The cap and the "... and N more." wording match
+        // the Bug 546 Save warning.)
+        const int ShownLimit = 20;
+        QStringList Shown = Preserved.mid(0, ShownLimit);
+        if (Preserved.size() > ShownLimit) {
+            Shown.append(tr("... and %1 more.")
+                             .arg(Preserved.size() - ShownLimit));
+        }
+        Notes.append(tr("This file holds content this version does not edit yet. "
+                        "That content is kept and will be written back when you save, "
+                        "but it is not shown here:\n%1")
+                         .arg(Shown.join(QStringLiteral("\n"))));
     }
     if (_Document.HadSkippedContent) {
         Notes.append(tr("A few small details could not be kept and will be "
@@ -2704,6 +3140,24 @@ void MainWindow::OnRemoveSection()
             DocDocument::SectionTitle(Siblings[Index]))) {
         return;
     }
+    // Bug 565: the schema requires at least one section in a
+    // boilerplate, so removing the last one removes the whole
+    // boilerplate element.
+    if (IsBoilerplatePath(Path) && Siblings.size() == 1) {
+        QMessageBox::StandardButton Answer = QMessageBox::question(
+            this, tr("Remove Boilerplate"),
+            tr("Remove the boilerplate and its section?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (Answer != QMessageBox::Yes) {
+            return;
+        }
+        _Document.RemoveBoilerplate();
+        SetModified(true);
+        _SelectedKey = QStringLiteral("front");
+        RebuildOutline();
+        FillDocumentSettingsForm();
+        return;
+    }
     QString Title = DocDocument::SectionTitle(Siblings[Index]);
     // Removing a section takes its subsections with it, so the
     // confirm names how many go along (Bug 446). The button and
@@ -2741,7 +3195,9 @@ void MainWindow::OnRemoveSection()
         _SelectedKey = QStringLiteral("section:") + PrevPath;
     } else {
         _SelectedKey = IsBackPath(Path) ? QStringLiteral("back")
-                                        : QStringLiteral("middle");
+                        : IsBoilerplatePath(Path)
+                        ? QStringLiteral("front")
+                        : QStringLiteral("middle");
     }
     SetModified(true);
     RebuildOutline();
@@ -3208,6 +3664,87 @@ static bool SavedFileUsesSrc(const QString& FilePath)
     return Pattern.match(Text).hasMatch();
 }
 
+/**
+ * @brief True when an existing output file can be opened for
+ *        writing (Bug 542).
+ *
+ * Opens the file for append and closes it at once, so the
+ * probe never truncates or changes the file. On Windows the
+ * open fails with a sharing violation when another program
+ * (for example Adobe Acrobat Reader) has the file open, and
+ * fails with access denied when the file is read-only. The
+ * caller must only probe files that already exist: opening
+ * for append would create a file that does not exist yet.
+ * @param Path The output file to probe. Must exist.
+ * @return True when the open succeeded.
+ */
+static bool OutputFileIsWritable(const QString& Path)
+{
+    QFile File(Path);
+    if (!File.open(QIODevice::Append)) {
+        return false;
+    }
+    File.close();
+    return true;
+}
+
+bool MainWindow::CheckOutputFilesForLocks()
+{
+    // Bug 542: probe each checked format's existing output
+    // file for writability before xml2rfc runs. A file that
+    // does not exist yet cannot be locked, so it is not
+    // probed, and the probe never creates a file. A
+    // read-only file is told apart from a locked one with
+    // QFileInfo::isWritable, so the message can say which
+    // it is. The check is a pre-flight improvement, not a
+    // guarantee: a file could be locked after the check but
+    // before xml2rfc runs, and xml2rfc's own failure remains
+    // the backstop.
+    struct FormatProbe {
+        QCheckBox* Check;
+        QString Extension;
+    };
+    const FormatProbe Formats[] = {
+        { _TextFormatCheck, QStringLiteral("txt") },
+        { _PdfFormatCheck, QStringLiteral("pdf") },
+        { _HtmlFormatCheck, QStringLiteral("html") },
+    };
+    QStringList LockedNames;
+    QStringList ReadOnlyNames;
+    for (const FormatProbe& Format : Formats) {
+        if (Format.Check == nullptr || !Format.Check->isChecked()) {
+            continue;
+        }
+        QString Path = OutputFilePath(Format.Extension);
+        if (Path.isEmpty() || !QFile::exists(Path)) {
+            continue;
+        }
+        QString Name = QFileInfo(Path).fileName();
+        if (!QFileInfo(Path).isWritable()) {
+            ReadOnlyNames << Name;
+            continue;
+        }
+        if (!OutputFileIsWritable(Path)) {
+            LockedNames << Name;
+        }
+    }
+    if (LockedNames.isEmpty() && ReadOnlyNames.isEmpty()) {
+        return true;
+    }
+    QString Message = tr("xml2rfc was not run because the following "
+                         "output file(s) cannot be written:\n\n");
+    for (const QString& Name : LockedNames) {
+        Message += tr("- %1 is open in another program. Close that "
+                      "program, then run xml2rfc again.\n").arg(Name);
+    }
+    for (const QString& Name : ReadOnlyNames) {
+        Message += tr("- %1 is read-only. Clear the read-only "
+                      "setting, then run xml2rfc again.\n").arg(Name);
+    }
+    QMessageBox::warning(this, tr("Output files cannot be written"), Message);
+    return false;
+}
+
 void MainWindow::OnRunXml2rfc()
 {
     if (_RunProcess->state() == QProcess::Running) {
@@ -3259,6 +3796,12 @@ void MainWindow::OnRunXml2rfc()
     // either way; the check is advisory, not a gate.
     if (_PdfFormatCheck->isChecked()) {
         CheckMonospaceFontForPdf();
+    }
+    // Bug 542: refuse to run when a checked format's existing
+    // output file is locked or read-only, instead of letting
+    // xml2rfc fail at the last step.
+    if (!CheckOutputFilesForLocks()) {
+        return;
     }
     _RunFailed = false;
     _RunLog->clear();
@@ -3592,7 +4135,7 @@ void MainWindow::OnBibliography()
     // provides. The radios pick which list the include goes into.
     QLabel* InsertLabel = new QLabel(tr("Insert:"), &Dialog);
     QLineEdit* TargetEdit = new QLineEdit(&Dialog);
-    TargetEdit->setPlaceholderText(tr("Target name"));
+    TargetEdit->setPlaceholderText(tr("Name to cite this entry by"));
     TargetEdit->setToolTip(
         tr("The name this document will cite the entry by."));
     QRadioButton* NormativeButton =
@@ -4097,6 +4640,439 @@ bool MainWindow::HasUsableMonospaceFont() const
     return Families.contains(QStringLiteral("Roboto Mono")) ||
            Families.contains(QStringLiteral("Courier New")) ||
            Families.contains(QStringLiteral("Courier"));
+}
+
+/**
+ * @brief Shows the comments and processing instructions dialog.
+ *
+ * Bugs 564/566: comments and processing instructions live all
+ * over the draft, so one dialog lists them all, in document
+ * order, on two tabs. Each row can be edited or removed, and
+ * new ones are added in the place the "Add new items in" box
+ * names — a top-level container, or after the selected row, so
+ * a comment or PI can go inside a reference or an author too.
+ * The list is re-read after every change, so the line numbers
+ * stay current. Closing the dialog rebuilds the outline when
+ * anything changed, since a body processing instruction may be
+ * shown on the page behind it.
+ */
+void MainWindow::OnCommentsAndProcessingInstructions()
+{
+    QDialog Dialog(this);
+    Dialog.setWindowTitle(tr("Comments and Processing Instructions"));
+    Dialog.resize(920, 460);
+
+    // The place a new comment or PI goes, stored as an integer
+    // on each item so the text can change without breaking it:
+    // 0 Document (after the draft), 1 Front, 2 Middle, 3 Back,
+    // 4 Boilerplate, 5 after the selected row.
+    QComboBox* PlaceCombo = new QComboBox(&Dialog);
+    PlaceCombo->addItem(tr("Document"), 0);
+    PlaceCombo->addItem(tr("Front"), 1);
+    PlaceCombo->addItem(tr("Middle"), 2);
+    PlaceCombo->addItem(tr("Back"), 3);
+    if (_Document.BoilerplateNode() != nullptr) {
+        PlaceCombo->addItem(tr("Boilerplate"), 4);
+    }
+    PlaceCombo->addItem(tr("After the selected row"), 5);
+    PlaceCombo->setToolTip(
+        tr("Where a new comment or processing instruction goes."));
+    QHBoxLayout* PlaceLayout = new QHBoxLayout();
+    PlaceLayout->addWidget(new QLabel(tr("Add new items in:"), &Dialog));
+    PlaceLayout->addWidget(PlaceCombo, 1);
+
+    QTabWidget* Tabs = new QTabWidget(&Dialog);
+
+    QWidget* CommentsTab = new QWidget(Tabs);
+    QTableWidget* CommentsTable = new QTableWidget(CommentsTab);
+    CommentsTable->setColumnCount(3);
+    CommentsTable->setHorizontalHeaderLabels(QStringList()
+        << tr("Line") << tr("Where") << tr("Comment"));
+    CommentsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    CommentsTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    CommentsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    CommentsTable->setWordWrap(true);
+    CommentsTable->horizontalHeader()->setSectionResizeMode(
+        0, QHeaderView::ResizeToContents);
+    CommentsTable->horizontalHeader()->setSectionResizeMode(
+        1, QHeaderView::ResizeToContents);
+    CommentsTable->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::Stretch);
+    CommentsTable->verticalHeader()->setVisible(false);
+    CommentsTable->verticalHeader()->setSectionResizeMode(
+        QHeaderView::ResizeToContents);
+    QPushButton* AddCommentButton =
+        new QPushButton(tr("Add Comment"), CommentsTab);
+    AddCommentButton->setToolTip(tr("Add a comment in the place named above."));
+    QPushButton* EditCommentButton =
+        new QPushButton(tr("Edit Comment"), CommentsTab);
+    EditCommentButton->setToolTip(tr("Edit the selected comment."));
+    QPushButton* RemoveCommentButton =
+        new QPushButton(tr("Remove Comment"), CommentsTab);
+    RemoveCommentButton->setToolTip(tr("Remove the selected comment."));
+    QHBoxLayout* CommentButtons = new QHBoxLayout();
+    CommentButtons->addWidget(AddCommentButton);
+    CommentButtons->addWidget(EditCommentButton);
+    CommentButtons->addWidget(RemoveCommentButton);
+    CommentButtons->addStretch(1);
+    QVBoxLayout* CommentsLayout = new QVBoxLayout(CommentsTab);
+    CommentsLayout->addWidget(CommentsTable);
+    CommentsLayout->addLayout(CommentButtons);
+    Tabs->addTab(CommentsTab, tr("Comments"));
+
+    QWidget* PisTab = new QWidget(Tabs);
+    QTableWidget* PisTable = new QTableWidget(PisTab);
+    PisTable->setColumnCount(4);
+    PisTable->setHorizontalHeaderLabels(QStringList()
+        << tr("Line") << tr("Where") << tr("Target") << tr("Data"));
+    PisTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    PisTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    PisTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    PisTable->setWordWrap(true);
+    PisTable->horizontalHeader()->setSectionResizeMode(
+        0, QHeaderView::ResizeToContents);
+    PisTable->horizontalHeader()->setSectionResizeMode(
+        1, QHeaderView::ResizeToContents);
+    PisTable->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::ResizeToContents);
+    PisTable->horizontalHeader()->setSectionResizeMode(
+        3, QHeaderView::Stretch);
+    PisTable->verticalHeader()->setVisible(false);
+    PisTable->verticalHeader()->setSectionResizeMode(
+        QHeaderView::ResizeToContents);
+    QPushButton* AddPiButton =
+        new QPushButton(tr("Add Processing Instruction"), PisTab);
+    AddPiButton->setToolTip(
+        tr("Add a processing instruction in the place named above."));
+    QPushButton* EditPiButton =
+        new QPushButton(tr("Edit Processing Instruction"), PisTab);
+    EditPiButton->setToolTip(tr("Edit the selected processing instruction."));
+    QPushButton* RemovePiButton =
+        new QPushButton(tr("Remove Processing Instruction"), PisTab);
+    RemovePiButton->setToolTip(
+        tr("Remove the selected processing instruction."));
+    QHBoxLayout* PiButtons = new QHBoxLayout();
+    PiButtons->addWidget(AddPiButton);
+    PiButtons->addWidget(EditPiButton);
+    PiButtons->addWidget(RemovePiButton);
+    PiButtons->addStretch(1);
+    QVBoxLayout* PisLayout = new QVBoxLayout(PisTab);
+    PisLayout->addWidget(PisTable);
+    PisLayout->addLayout(PiButtons);
+    Tabs->addTab(PisTab, tr("Processing Instructions"));
+
+    QPushButton* CloseButton = new QPushButton(tr("Close"), &Dialog);
+    QHBoxLayout* ButtonLayout = new QHBoxLayout();
+    ButtonLayout->addStretch(1);
+    ButtonLayout->addWidget(CloseButton);
+    QVBoxLayout* Layout = new QVBoxLayout(&Dialog);
+    Layout->addLayout(PlaceLayout);
+    Layout->addWidget(Tabs, 1);
+    Layout->addLayout(ButtonLayout);
+    connect(CloseButton, &QPushButton::clicked, &Dialog, &QDialog::accept);
+
+    // The items, in document order. The row's line item carries
+    // its index here, so the buttons find the node again after
+    // a re-enumeration. The nodes are borrowed: the dialog is
+    // modal, and every change re-reads the list at once.
+    QVector<DocCommentItem> Items;
+    bool Changed = false;
+
+    auto FillTables = [&]() {
+        Items = _Document.CommentItems();
+        CommentsTable->setRowCount(0);
+        PisTable->setRowCount(0);
+        for (int i = 0; i < Items.size(); ++i) {
+            const DocCommentItem& Item = Items[i];
+            QTableWidget* Table = Item.IsProcessingInstruction
+                ? PisTable : CommentsTable;
+            int Row = Table->rowCount();
+            Table->insertRow(Row);
+            QTableWidgetItem* LineItem = new QTableWidgetItem(
+                Item.Line > 0 ? QString::number(Item.Line) : QString());
+            LineItem->setData(Qt::UserRole, i);
+            Table->setItem(Row, 0, LineItem);
+            Table->setItem(Row, 1,
+                new QTableWidgetItem(Item.ContainerLabel));
+            if (Item.IsProcessingInstruction) {
+                Table->setItem(Row, 2, new QTableWidgetItem(Item.Target));
+                Table->setItem(Row, 3, new QTableWidgetItem(Item.Text));
+            } else {
+                Table->setItem(Row, 2, new QTableWidgetItem(Item.Text));
+            }
+        }
+        CommentsTable->resizeRowsToContents();
+        PisTable->resizeRowsToContents();
+    };
+
+    // The selected row's index into Items, or -1.
+    auto SelectedIndex = [&](QTableWidget* Table) -> int {
+        int Row = Table->currentRow();
+        if (Row < 0) {
+            return -1;
+        }
+        QTableWidgetItem* LineItem = Table->item(Row, 0);
+        if (LineItem == nullptr) {
+            return -1;
+        }
+        int Index = LineItem->data(Qt::UserRole).toInt();
+        if (Index < 0 || Index >= Items.size()) {
+            return -1;
+        }
+        return Index;
+    };
+
+    // Where a new comment or PI goes for a place and a table:
+    // the parent to append to, or the node to insert after.
+    auto ResolvePlace = [&](int Place, QTableWidget* Table,
+                            xmlNodePtr& Parent, xmlNodePtr& After) -> bool {
+        Parent = nullptr;
+        After = nullptr;
+        switch (Place) {
+        case 0:  // Document: after <rfc>, a trailing comment or PI.
+            After = _Document.RfcNode();
+            return After != nullptr;
+        case 1:
+            Parent = _Document.FrontNode();
+            break;
+        case 2:
+            Parent = _Document.MiddleNode();
+            break;
+        case 3:
+            Parent = _Document.BackNode();
+            break;
+        case 4:
+            Parent = _Document.BoilerplateNode();
+            break;
+        case 5: {
+            int Index = SelectedIndex(Table);
+            if (Index < 0) {
+                return false;
+            }
+            After = Items[Index].Node;
+            return After != nullptr;
+        }
+        default:
+            return false;
+        }
+        return Parent != nullptr;
+    };
+
+    connect(AddCommentButton, &QPushButton::clicked, &Dialog, [&]() {
+        xmlNodePtr Parent = nullptr;
+        xmlNodePtr After = nullptr;
+        if (!ResolvePlace(PlaceCombo->currentData().toInt(),
+                          CommentsTable, Parent, After)) {
+            return;
+        }
+        bool Ok = false;
+        QString Text = QInputDialog::getMultiLineText(
+            &Dialog, tr("Add Comment"), tr("Comment:"), QString(), &Ok);
+        if (!Ok) {
+            return;
+        }
+        QByteArray TextUtf8 = Text.toUtf8();
+        xmlNodePtr Node = xmlNewComment(
+            reinterpret_cast<const xmlChar*>(TextUtf8.constData()));
+        if (Node == nullptr) {
+            return;
+        }
+        if (After != nullptr) {
+            xmlAddNextSibling(After, Node);
+        } else {
+            xmlAddChild(Parent, Node);
+        }
+        SetModified(true);
+        Changed = true;
+        FillTables();
+    });
+
+    auto EditComment = [&]() {
+        int Index = SelectedIndex(CommentsTable);
+        if (Index < 0) {
+            return;
+        }
+        const DocCommentItem& Item = Items[Index];
+        bool Ok = false;
+        QString Text = QInputDialog::getMultiLineText(
+            &Dialog, tr("Edit Comment"), tr("Comment:"), Item.Text, &Ok);
+        if (!Ok) {
+            return;
+        }
+        DocDocument::SetNodeText(Item.Node, Text);
+        SetModified(true);
+        Changed = true;
+        FillTables();
+    };
+    connect(EditCommentButton, &QPushButton::clicked, &Dialog, EditComment);
+    connect(CommentsTable, &QTableWidget::itemDoubleClicked,
+            &Dialog, [&](QTableWidgetItem*) { EditComment(); });
+
+    connect(RemoveCommentButton, &QPushButton::clicked, &Dialog, [&]() {
+        int Index = SelectedIndex(CommentsTable);
+        if (Index < 0) {
+            return;
+        }
+        const DocCommentItem& Item = Items[Index];
+        if (!Item.Text.trimmed().isEmpty()) {
+            QMessageBox::StandardButton Answer = QMessageBox::question(
+                &Dialog, tr("Remove Comment"),
+                tr("Remove this comment?"),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (Answer != QMessageBox::Yes) {
+                return;
+            }
+        }
+        DocDocument::RemoveNode(Item.Node);
+        SetModified(true);
+        Changed = true;
+        FillTables();
+    });
+
+    connect(AddPiButton, &QPushButton::clicked, &Dialog, [&]() {
+        xmlNodePtr Parent = nullptr;
+        xmlNodePtr After = nullptr;
+        if (!ResolvePlace(PlaceCombo->currentData().toInt(),
+                          PisTable, Parent, After)) {
+            return;
+        }
+        bool Ok = false;
+        QString Target = QInputDialog::getText(
+            &Dialog, tr("Add Processing Instruction"),
+            tr("Target:"), QLineEdit::Normal, QString(), &Ok);
+        if (!Ok || Target.trimmed().isEmpty()) {
+            return;
+        }
+        Target = Target.trimmed();
+        static const QRegularExpression TargetPattern(
+            QStringLiteral("^[A-Za-z_][A-Za-z0-9_.:-]*$"));
+        if (!TargetPattern.match(Target).hasMatch() ||
+            Target.compare(QStringLiteral("xml"), Qt::CaseInsensitive) == 0) {
+            QMessageBox::warning(
+                &Dialog, tr("Add Processing Instruction"),
+                tr("The target must be a name (letters, digits, and "
+                   "_ . : -), and must not be \"xml\"."));
+            return;
+        }
+        QString Data = QInputDialog::getMultiLineText(
+            &Dialog, tr("Add Processing Instruction"),
+            tr("Data:"), QString(), &Ok);
+        if (!Ok) {
+            return;
+        }
+        QByteArray TargetUtf8 = Target.toUtf8();
+        QByteArray DataUtf8 = Data.toUtf8();
+        xmlNodePtr Node = xmlNewPI(
+            reinterpret_cast<const xmlChar*>(TargetUtf8.constData()),
+            reinterpret_cast<const xmlChar*>(DataUtf8.constData()));
+        if (Node == nullptr) {
+            return;
+        }
+        if (After != nullptr) {
+            xmlAddNextSibling(After, Node);
+        } else {
+            xmlAddChild(Parent, Node);
+        }
+        SetModified(true);
+        Changed = true;
+        FillTables();
+    });
+
+    auto EditPi = [&]() {
+        int Index = SelectedIndex(PisTable);
+        if (Index < 0) {
+            return;
+        }
+        const DocCommentItem& Item = Items[Index];
+        QDialog EditDialog(&Dialog);
+        EditDialog.setWindowTitle(tr("Edit Processing Instruction"));
+        QLineEdit* TargetEdit = new QLineEdit(Item.Target, &EditDialog);
+        TargetEdit->setPlaceholderText(tr("Target"));
+        QPlainTextEdit* DataEdit = new QPlainTextEdit(Item.Text, &EditDialog);
+        DataEdit->setPlaceholderText(tr("Data"));
+        QFormLayout* EditLayout = new QFormLayout(&EditDialog);
+        EditLayout->addRow(tr("Target:"), TargetEdit);
+        EditLayout->addRow(tr("Data:"), DataEdit);
+        QPushButton* OkButton = new QPushButton(tr("OK"), &EditDialog);
+        QPushButton* CancelButton =
+            new QPushButton(tr("Cancel"), &EditDialog);
+        QHBoxLayout* EditButtons = new QHBoxLayout();
+        EditButtons->addStretch(1);
+        EditButtons->addWidget(OkButton);
+        EditButtons->addWidget(CancelButton);
+        EditLayout->addRow(EditButtons);
+        connect(OkButton, &QPushButton::clicked,
+                &EditDialog, &QDialog::accept);
+        connect(CancelButton, &QPushButton::clicked,
+                &EditDialog, &QDialog::reject);
+        if (EditDialog.exec() != QDialog::Accepted) {
+            return;
+        }
+        QString NewTarget = TargetEdit->text().trimmed();
+        QString NewData = DataEdit->toPlainText();
+        static const QRegularExpression TargetPattern(
+            QStringLiteral("^[A-Za-z_][A-Za-z0-9_.:-]*$"));
+        if (NewTarget.isEmpty() ||
+            !TargetPattern.match(NewTarget).hasMatch() ||
+            NewTarget.compare(QStringLiteral("xml"),
+                              Qt::CaseInsensitive) == 0) {
+            QMessageBox::warning(
+                &Dialog, tr("Edit Processing Instruction"),
+                tr("The target must be a name (letters, digits, and "
+                   "_ . : -), and must not be \"xml\"."));
+            return;
+        }
+        if (NewTarget != Item.Target) {
+            // A PI target cannot be renamed in place, so the PI
+            // is replaced by a new one with the same data, in
+            // the same position.
+            QByteArray TargetUtf8 = NewTarget.toUtf8();
+            QByteArray DataUtf8 = NewData.toUtf8();
+            xmlNodePtr NewNode = xmlNewPI(
+                reinterpret_cast<const xmlChar*>(TargetUtf8.constData()),
+                reinterpret_cast<const xmlChar*>(DataUtf8.constData()));
+            if (NewNode == nullptr) {
+                return;
+            }
+            xmlAddPrevSibling(Item.Node, NewNode);
+            DocDocument::RemoveNode(Item.Node);
+        } else if (NewData != Item.Text) {
+            DocDocument::SetNodeText(Item.Node, NewData);
+        } else {
+            return;
+        }
+        SetModified(true);
+        Changed = true;
+        FillTables();
+    };
+    connect(EditPiButton, &QPushButton::clicked, &Dialog, EditPi);
+    connect(PisTable, &QTableWidget::itemDoubleClicked,
+            &Dialog, [&](QTableWidgetItem*) { EditPi(); });
+
+    connect(RemovePiButton, &QPushButton::clicked, &Dialog, [&]() {
+        int Index = SelectedIndex(PisTable);
+        if (Index < 0) {
+            return;
+        }
+        const DocCommentItem& Item = Items[Index];
+        QMessageBox::StandardButton Answer = QMessageBox::question(
+            &Dialog, tr("Remove Processing Instruction"),
+            tr("Remove the processing instruction \"%1\"?").arg(Item.Target),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (Answer != QMessageBox::Yes) {
+            return;
+        }
+        DocDocument::RemoveNode(Item.Node);
+        SetModified(true);
+        Changed = true;
+        FillTables();
+    });
+
+    FillTables();
+    Dialog.exec();
+    if (Changed) {
+        RebuildOutline();
+    }
 }
 
 // Bug 532: when a PDF run is about to happen and no usable
@@ -5573,7 +6549,8 @@ void MainWindow::OnEditSettingsNoteName()
         return;
     }
     if (!TextEditor::EditInlineElement(this, tr("Edit Name"), NameNode,
-                                       QStringLiteral("name"), &_Document)) {
+                                       QStringLiteral("name"), &_Document,
+                                       tr("Name of the note"))) {
         return;
     }
     _SettingsNoteNameEdit->setText(DocDocument::ChildText(Note, "name"));
@@ -5590,6 +6567,50 @@ void MainWindow::OnSettingsNoteRemoveChanged()
         Notes.first(), "removeInRFC",
         _SettingsNoteRemoveCheck->isChecked() ? QStringLiteral("true")
                                               : QString());
+    SetModified(true);
+}
+
+void MainWindow::RefreshDocumentConsensusCheck()
+{
+    QSignalBlocker BlockConsensus(_DocumentConsensusCheck);
+    xmlNodePtr Rfc = _Document.RfcNode();
+    QString Consensus = DocDocument::NodeAttribute(Rfc, "consensus");
+    bool Checked;
+    if (Consensus == QLatin1String("true") ||
+        Consensus == QLatin1String("yes")) {
+        Checked = true;
+    } else if (Consensus == QLatin1String("false") ||
+               Consensus == QLatin1String("no")) {
+        Checked = false;
+    } else {
+        // No explicit value: a Standards Track draft carries
+        // consensus, any other category does not.
+        Checked = DocDocument::NodeAttribute(Rfc, "category") ==
+                QLatin1String("std");
+    }
+    _DocumentConsensusCheck->setChecked(Checked);
+}
+
+void MainWindow::OnDocumentConsensusChanged()
+{
+    xmlNodePtr Rfc = _Document.RfcNode();
+    if (Rfc == nullptr) {
+        return;
+    }
+    bool Checked = _DocumentConsensusCheck->isChecked();
+    if (Checked) {
+        DocDocument::SetNodeAttribute(Rfc, "consensus",
+                                      QStringLiteral("true"));
+    } else if (DocDocument::NodeAttribute(Rfc, "category") ==
+               QLatin1String("std")) {
+        // An unchecked box on a Standards Track draft writes
+        // an explicit consensus="false", so the save defaults
+        // do not put "true" back.
+        DocDocument::SetNodeAttribute(Rfc, "consensus",
+                                      QStringLiteral("false"));
+    } else {
+        DocDocument::SetNodeAttribute(Rfc, "consensus", QString());
+    }
     SetModified(true);
 }
 
@@ -5625,6 +6646,35 @@ void MainWindow::OnRemoveNote()
     }
     _Document.RemoveNoteNode(0);
     SetModified(true);
+    FillDocumentSettingsForm();
+}
+
+void MainWindow::OnAddBoilerplate()
+{
+    if (_Document.BoilerplateNode() != nullptr) {
+        return;
+    }
+    _Document.AddBoilerplate();
+    SetModified(true);
+    RebuildOutline();
+    FillDocumentSettingsForm();
+}
+
+void MainWindow::OnRemoveBoilerplate()
+{
+    if (_Document.BoilerplateNode() == nullptr) {
+        return;
+    }
+    QMessageBox::StandardButton Answer = QMessageBox::question(
+        this, tr("Remove Boilerplate"),
+        tr("Remove this boilerplate and its sections?"),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (Answer != QMessageBox::Yes) {
+        return;
+    }
+    _Document.RemoveBoilerplate();
+    SetModified(true);
+    RebuildOutline();
     FillDocumentSettingsForm();
 }
 
@@ -5763,7 +6813,8 @@ void MainWindow::OnEditSectionTitle()
         return;
     }
     if (!TextEditor::EditInlineElement(this, tr("Edit Title"), NameNode,
-                                       QStringLiteral("name"), &_Document)) {
+                                       QStringLiteral("name"), &_Document,
+                                       tr("Title of the section"))) {
         return;
     }
     // The pop-up wrote the runs into the <name>; the preview and
@@ -5819,6 +6870,50 @@ void MainWindow::OnSectionAnchorEdited()
             _SectionAnchorEdit->setText(Old);
         }
     }
+}
+
+void MainWindow::OnSectionNumberedChanged()
+{
+    xmlNodePtr Section = FindSection(_SectionPath);
+    if (Section == nullptr) {
+        return;
+    }
+    // Bug 562: checked is the schema default, so the attribute
+    // is removed; unchecked writes numbered="false".
+    DocDocument::SetNodeAttribute(Section, "numbered",
+        _SectionNumberedCheck->isChecked() ? QString()
+        : QStringLiteral("false"));
+    SetModified(true);
+}
+
+void MainWindow::OnSectionTocChanged()
+{
+    xmlNodePtr Section = FindSection(_SectionPath);
+    if (Section == nullptr) {
+        return;
+    }
+    // Bug 562: Default is the schema default, so the attribute
+    // is removed; Include writes toc="include" and Exclude
+    // writes toc="exclude".
+    int Index = _SectionTocCombo->currentIndex();
+    DocDocument::SetNodeAttribute(Section, "toc",
+        Index == 1 ? QStringLiteral("include")
+        : Index == 2 ? QStringLiteral("exclude") : QString());
+    SetModified(true);
+}
+
+void MainWindow::OnSectionRemoveInRFCChanged()
+{
+    xmlNodePtr Section = FindSection(_SectionPath);
+    if (Section == nullptr) {
+        return;
+    }
+    // Bug 562: a checked box writes removeInRFC="true"; an
+    // unchecked box removes the attribute (schema default).
+    DocDocument::SetNodeAttribute(Section, "removeInRFC",
+        _SectionRemoveInRFC->isChecked() ? QStringLiteral("true")
+        : QString());
+    SetModified(true);
 }
 
 void MainWindow::OnSectionBodyEdited()
@@ -6159,6 +7254,16 @@ void MainWindow::RebuildOutline()
     Date->setText(0, tr("Date"));
     Date->setData(0, Qt::UserRole, KindDate);
 
+    // Bug 565: the boilerplate sections, after the date, shown
+    // like sections. Their paths carry a "boilerplate:"
+    // prefix so they never collide with the middle paths.
+    QVector<xmlNodePtr> BoilerplateSections =
+        _Document.BoilerplateSectionNodes();
+    for (int i = 0; i < BoilerplateSections.size(); ++i) {
+        AddSectionItem(Front, BoilerplateSections[i],
+                       QStringLiteral("boilerplate:") + QString::number(i));
+    }
+
     QTreeWidgetItem* Middle = new QTreeWidgetItem(_Outline);
     Middle->setText(0, tr("Middle"));
     Middle->setData(0, Qt::UserRole, KindMiddle);
@@ -6214,6 +7319,11 @@ void MainWindow::RebuildOutline()
  */
 static QString SectionNumberFromPath(const QString& Path)
 {
+    if (IsBoilerplatePath(Path)) {
+        // A boilerplate section is not numbered in the
+        // document, so it shows with no number (Bug 565).
+        return QString();
+    }
     if (IsBackPath(Path)) {
         // Appendices are lettered, matching what xml2rfc prints:
         // "Appendix A" at the top level, "A.1" below it.
@@ -6242,7 +7352,9 @@ void MainWindow::AddSectionItem(QTreeWidgetItem* Parent, xmlNodePtr Section,
     QTreeWidgetItem* Item = new QTreeWidgetItem(Parent);
     QString Title = DocDocument::SectionTitle(Section).trimmed().isEmpty()
         ? tr("(untitled)") : DocDocument::SectionTitle(Section);
-    Item->setText(0, SectionNumberFromPath(Path) + QStringLiteral(" ") + Title);
+    QString Number = SectionNumberFromPath(Path);
+    Item->setText(0, Number.isEmpty()
+        ? Title : Number + QStringLiteral(" ") + Title);
     Item->setData(0, Qt::UserRole, KindSection);
     Item->setData(0, Qt::UserRole + 1, Path);
     QVector<xmlNodePtr> Children = DocDocument::ChildSectionNodes(Section);
@@ -6457,7 +7569,7 @@ void MainWindow::ShowDetailsFor(QTreeWidgetItem* Item)
         _AbstractEditCurrent = true;
         QVector<DocPreservedItem> Preserved = _Document.AbstractPreservedNodes();
         _AbstractEdit->SetPreservedNodes(Preserved);
-        int Blocks = Preserved.size();
+        int Blocks = PreservedBodyBlockCount(Preserved);
         if (Blocks > 0) {
             QString Word = (Blocks == 1) ? tr("block") : tr("blocks");
             _AbstractPreservedLabel->setText(
@@ -6553,6 +7665,17 @@ void MainWindow::ShowDetailsFor(QTreeWidgetItem* Item)
 
 void MainWindow::FillDocumentSettingsForm()
 {
+    QSignalBlocker BlockCategory(_DocumentCategoryCombo);
+    QSignalBlocker BlockIpr(_DocumentIprCombo);
+    QSignalBlocker BlockSubmission(_DocumentSubmissionCombo);
+    QSignalBlocker BlockConsensus(_DocumentConsensusCheck);
+    QSignalBlocker BlockSortRefs(_DocumentSortRefsCheck);
+    QSignalBlocker BlockSymRefs(_DocumentSymRefsCheck);
+    QSignalBlocker BlockTocInclude(_DocumentTocIncludeCheck);
+    QSignalBlocker BlockTocDepth(_DocumentTocDepthSpin);
+    QSignalBlocker BlockIndexInclude(_DocumentIndexIncludeCheck);
+    QSignalBlocker BlockObsoletes(_DocumentObsoletesEdit);
+    QSignalBlocker BlockUpdates(_DocumentUpdatesEdit);
     QSignalBlocker BlockTitle(_SettingsTitleEdit);
     QSignalBlocker BlockAbbrev(_SettingsTitleAbbrevEdit);
     QSignalBlocker BlockAscii(_SettingsTitleAsciiEdit);
@@ -6576,6 +7699,48 @@ void MainWindow::FillDocumentSettingsForm()
     } else {
         _SettingsTitleBreaksLabel->hide();
     }
+    // Bug 563: the Document group shows the <rfc> attributes,
+    // or the schema default while none is stored. The version
+    // and language are shown read-only, with the schema
+    // default (3, en) while none is stored.
+    xmlNodePtr Rfc = _Document.RfcNode();
+    _DocumentNameLabel->setText(_Document.DocName());
+    QString Version = DocDocument::NodeAttribute(Rfc, "version");
+    _DocumentVersionLabel->setText(
+        Version.isEmpty() ? QStringLiteral("3") : Version);
+    QString Lang = DocDocument::NodeAttribute(Rfc, "lang");
+    _DocumentLangLabel->setText(
+        Lang.isEmpty() ? QStringLiteral("en") : Lang);
+    QString Category = DocDocument::NodeAttribute(Rfc, "category");
+    _DocumentCategoryCombo->setCurrentIndex(
+        qMax(0, _DocumentCategoryCombo->findText(
+            Category.isEmpty() ? QStringLiteral("std") : Category)));
+    QString Ipr = DocDocument::NodeAttribute(Rfc, "ipr");
+    _DocumentIprCombo->setCurrentText(
+        Ipr.isEmpty() ? QStringLiteral("trust200902") : Ipr);
+    QString Submission = DocDocument::NodeAttribute(Rfc, "submissionType");
+    _DocumentSubmissionCombo->setCurrentIndex(
+        qMax(0, _DocumentSubmissionCombo->findText(
+            Submission.isEmpty() ? QStringLiteral("IETF") : Submission)));
+    RefreshDocumentConsensusCheck();
+    _DocumentSortRefsCheck->setChecked(
+        DocDocument::NodeAttribute(Rfc, "sortRefs") ==
+        QLatin1String("true"));
+    _DocumentSymRefsCheck->setChecked(
+        DocDocument::NodeAttribute(Rfc, "symRefs") !=
+        QLatin1String("false"));
+    _DocumentTocIncludeCheck->setChecked(
+        DocDocument::NodeAttribute(Rfc, "tocInclude") !=
+        QLatin1String("false"));
+    int TocDepth = DocDocument::NodeAttribute(Rfc, "tocDepth").toInt();
+    _DocumentTocDepthSpin->setValue(TocDepth > 0 ? TocDepth : 3);
+    _DocumentIndexIncludeCheck->setChecked(
+        DocDocument::NodeAttribute(Rfc, "indexInclude") !=
+        QLatin1String("false"));
+    _DocumentObsoletesEdit->setText(
+        DocDocument::NodeAttribute(Rfc, "obsoletes"));
+    _DocumentUpdatesEdit->setText(
+        DocDocument::NodeAttribute(Rfc, "updates"));
     // Series info rows map one-to-one onto the table; the
     // Internet-Draft row's value is the draft name and is not
     // editable here.
@@ -6632,10 +7797,28 @@ void MainWindow::FillDocumentSettingsForm()
             _SettingsNotePreservedLabel->hide();
         }
     }
+    // Bug 565: the boilerplate row shows whether a boilerplate
+    // is present and which button applies.
+    xmlNodePtr Boilerplate = _Document.BoilerplateNode();
+    if (Boilerplate == nullptr) {
+        _BoilerplateLabel->setText(
+            tr("This draft uses the generated boilerplate."));
+        _AddBoilerplateButton->show();
+        _RemoveBoilerplateButton->hide();
+    } else {
+        int BoilerplateSections =
+            DocDocument::ChildElements(Boilerplate, "section").size();
+        _BoilerplateLabel->setText(
+            tr("This draft has its own boilerplate (%1 %2, shown in the outline).")
+            .arg(BoilerplateSections)
+            .arg(BoilerplateSections == 1 ? tr("section") : tr("sections")));
+        _AddBoilerplateButton->hide();
+        _RemoveBoilerplateButton->show();
+    }
     if (FrontHasPreservedContent(_Document.FrontNode())) {
         _SettingsPreservedLabel->setText(
             tr("This file also holds front matter this version does not "
-               "edit (the generated boilerplate, for example). It is "
+               "edit (the table of contents, for example). It is "
                "kept when you save."));
         _SettingsPreservedLabel->show();
     } else {
@@ -7402,7 +8585,8 @@ void MainWindow::OnEditReferenceGroupName()
         return;
     }
     if (!TextEditor::EditInlineElement(this, tr("Edit List Name"), NameNode,
-                                       QStringLiteral("name"), &_Document)) {
+                                       QStringLiteral("name"), &_Document,
+                                       tr("Name of the reference list"))) {
         return;
     }
     // The pop-up wrote the runs into the <name>; the preview and
@@ -8740,7 +9924,8 @@ void MainWindow::OnEditReferenceAnnotation()
     if (!TextEditor::EditInlineElement(this, tr("Edit Annotation"),
                                        AnnotationNode,
                                        QStringLiteral("annotation"),
-                                       &_Document)) {
+                                       &_Document,
+                                       tr("Extra prose shown after the reference entry"))) {
         if (Created) {
             DocDocument::RemoveNode(AnnotationNode);
         }
@@ -8766,7 +9951,8 @@ void MainWindow::OnEditReferenceRefContent()
     if (!TextEditor::EditInlineElement(this, tr("Edit refcontent"),
                                        RefContentNode,
                                        QStringLiteral("refcontent"),
-                                       &_Document)) {
+                                       &_Document,
+                                       tr("Extra content shown with the reference entry"))) {
         if (Created) {
             DocDocument::RemoveNode(RefContentNode);
         }
@@ -8818,10 +10004,13 @@ void MainWindow::OnAddSeriesInfo()
     if (Entry == nullptr) {
         return;
     }
-    AddReferenceSeriesNode(Entry);
+    xmlNodePtr Added = AddReferenceSeriesNode(Entry);
     SetModified(true);
     FillReferenceEntryForm();
-    int Row = _ReferenceSeriesTable->rowCount() - 1;
+    // Bug 567: the added row is found by its node, not by
+    // assuming it is last — a front row is not last when
+    // direct rows follow it.
+    int Row = ReferenceSeriesNodes(Entry).indexOf(Added);
     if (Row >= 0) {
         _ReferenceSeriesTable->setCurrentCell(Row, 0);
         QTableWidgetItem* Cell = _ReferenceSeriesTable->item(Row, 0);
@@ -8987,6 +10176,9 @@ void MainWindow::FillSectionForm()
 {
     QSignalBlocker BlockTitle(_SectionTitleEdit);
     QSignalBlocker BlockAnchor(_SectionAnchorEdit);
+    QSignalBlocker BlockNumbered(_SectionNumberedCheck);
+    QSignalBlocker BlockToc(_SectionTocCombo);
+    QSignalBlocker BlockRemove(_SectionRemoveInRFC);
     QSignalBlocker BlockBody(_SectionBodyEdit);
     xmlNodePtr Section = FindSection(_SectionPath);
     if (Section == nullptr) {
@@ -9008,6 +10200,18 @@ void MainWindow::FillSectionForm()
         Anchor = SlugAnchor(DocDocument::SectionTitle(Section));
     }
     _SectionAnchorEdit->setText(Anchor);
+    // Bug 562: the attribute controls show the stored value,
+    // or the schema default while none is stored.
+    _SectionNumberedCheck->setChecked(
+        DocDocument::NodeAttribute(Section, "numbered") !=
+        QLatin1String("false"));
+    QString Toc = DocDocument::NodeAttribute(Section, "toc");
+    _SectionTocCombo->setCurrentIndex(
+        Toc == QLatin1String("include") ? 1
+        : Toc == QLatin1String("exclude") ? 2 : 0);
+    _SectionRemoveInRFC->setChecked(
+        DocDocument::NodeAttribute(Section, "removeInRFC") ==
+        QLatin1String("true"));
     _SectionBodyEdit->SetBodyNodes(DocDocument::BodyNodes(Section));
     // Bug 528 fix: the body editor now holds this document's
     // section, so its syncs may write back.
@@ -9015,7 +10219,7 @@ void MainWindow::FillSectionForm()
     QVector<DocPreservedItem> Preserved =
         DocDocument::PreservedBodyNodes(Section);
     _SectionBodyEdit->SetPreservedNodes(Preserved);
-    int Blocks = Preserved.size();
+    int Blocks = PreservedBodyBlockCount(Preserved);
     if (Blocks > 0) {
         QString Word = (Blocks == 1) ? tr("block") : tr("blocks");
         _SectionPreservedLabel->setText(

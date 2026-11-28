@@ -60,6 +60,7 @@ class QMenu;
 class QPlainTextEdit;
 class QPushButton;
 class QRadioButton;
+class QSpinBox;
 class QStackedWidget;
 class QTableWidget;
 class QTreeWidget;
@@ -583,6 +584,17 @@ private slots:
     void OnBibliography();
 
     /**
+     * @brief Shows the comments and processing instructions
+     *        dialog, with one tab for each.
+     *
+     * Bugs 564/566: comments and processing instructions are
+     * document-wide, so one dialog lists them all, in
+     * document order, and lets the author edit, add, and
+     * remove them.
+     */
+    void OnCommentsAndProcessingInstructions();
+
+    /**
      * @brief Asks for an RFC number and opens the published RFC
      *        in the system viewer, in a format that exists for it.
      */
@@ -732,6 +744,34 @@ private slots:
     void OnRemoveNote();
 
     /**
+     * @brief Adds a <boilerplate> element to the document
+     *        front, with one empty section, after confirming.
+     *
+     * Bug 565: the schema requires at least one section, so
+     * the element is created with one.
+     */
+    void OnAddBoilerplate();
+
+    /**
+     * @brief Removes the <boilerplate> element, after
+     *        confirming, and clears its outline items.
+     *
+     * Bug 565.
+     */
+    void OnRemoveBoilerplate();
+
+    /**
+     * @brief Writes the document consensus checkbox into the
+     *        <rfc> element.
+     *
+     * Bug 563: an unchecked box on a Standards Track draft
+     * writes an explicit consensus="false", so the save
+     * defaults do not put "true" back; otherwise an
+     * unchecked box removes the attribute.
+     */
+    void OnDocumentConsensusChanged();
+
+    /**
      * @brief Writes the edited abstract into the document.
      */
     void OnAbstractEdited();
@@ -771,6 +811,32 @@ private slots:
      * refused while the anchor is cited.
      */
     void OnSectionAnchorEdited();
+
+    /**
+     * @brief Writes the shown section's numbered attribute.
+     *
+     * Bug 562: a checked box is the schema default, so the
+     * attribute is removed; an unchecked box writes
+     * numbered="false".
+     */
+    void OnSectionNumberedChanged();
+
+    /**
+     * @brief Writes the shown section's toc attribute.
+     *
+     * Bug 562: Default is the schema default, so the attribute
+     * is removed; Include writes toc="include" and Exclude
+     * writes toc="exclude".
+     */
+    void OnSectionTocChanged();
+
+    /**
+     * @brief Writes the shown section's removeInRFC attribute.
+     *
+     * Bug 562: a checked box writes removeInRFC="true"; an
+     * unchecked box removes the attribute (schema default).
+     */
+    void OnSectionRemoveInRFCChanged();
 
     /**
      * @brief Writes the edited section body into the document.
@@ -820,6 +886,17 @@ private:
      *        selection where the selected part still exists.
      */
     void RebuildOutline();
+
+    /**
+     * @brief Refreshes the document consensus checkbox from
+     *        the <rfc> element.
+     *
+     * Bug 563: the box shows the effective value — the
+     * explicit consensus attribute when one is present,
+     * otherwise true for a Standards Track draft (category
+     * "std") and false otherwise.
+     */
+    void RefreshDocumentConsensusCheck();
 
     /**
      * @brief Finishes changing an anchor from a gear menu or the
@@ -1152,6 +1229,22 @@ private:
     QString OutputFilePath(const QString& Extension) const;
 
     /**
+     * @brief Probes the checked formats' existing output files
+     *        for locks before xml2rfc runs (Bug 542).
+     *
+     * A checked format's output file that already exists is
+     * opened for append and closed at once; when the open
+     * fails the file is locked or read-only. When any output
+     * cannot be written, one message names the locked or
+     * read-only files and the run is refused, so xml2rfc does
+     * not fail at the last step. A format that is unchecked
+     * and an output that does not exist yet are not probed.
+     * @return True when no checked output is locked or
+     *         read-only and the run may go ahead.
+     */
+    bool CheckOutputFilesForLocks();
+
+    /**
      * @brief Enables each View button only when its format is
      *        checked and its output file exists.
      */
@@ -1281,6 +1374,9 @@ private:
     QLineEdit* _SectionTitleEdit;
     QPushButton* _EditSectionTitleButton;
     QLineEdit* _SectionAnchorEdit;
+    QCheckBox* _SectionNumberedCheck;
+    QComboBox* _SectionTocCombo;
+    QCheckBox* _SectionRemoveInRFC;
     TextEditor* _SectionBodyEdit;
     QLabel* _SectionPreservedLabel;
     QLabel* _SectionRequiredLabel;
@@ -1340,6 +1436,23 @@ private:
     QLabel* _SettingsNoteExtraLabel;
     QLabel* _SettingsNotePreservedLabel;
     QLabel* _SettingsPreservedLabel;
+    QComboBox* _DocumentCategoryCombo;
+    QComboBox* _DocumentIprCombo;
+    QComboBox* _DocumentSubmissionCombo;
+    QCheckBox* _DocumentConsensusCheck;
+    QCheckBox* _DocumentSortRefsCheck;
+    QCheckBox* _DocumentSymRefsCheck;
+    QCheckBox* _DocumentTocIncludeCheck;
+    QSpinBox* _DocumentTocDepthSpin;
+    QCheckBox* _DocumentIndexIncludeCheck;
+    QLineEdit* _DocumentObsoletesEdit;
+    QLineEdit* _DocumentUpdatesEdit;
+    QLabel* _DocumentNameLabel;
+    QLabel* _DocumentVersionLabel;
+    QLabel* _DocumentLangLabel;
+    QLabel* _BoilerplateLabel;
+    QPushButton* _AddBoilerplateButton;
+    QPushButton* _RemoveBoilerplateButton;
 
     QCheckBox* _TextFormatCheck;
     QCheckBox* _PdfFormatCheck;

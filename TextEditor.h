@@ -194,6 +194,8 @@ public:
      *        empty is removed.
      * @param Document The document, for display names; may be
      *        null, in which case no display names are shown.
+     * @param Placeholder The greyed-out hint shown in the edit
+     *        when it is empty.
      * @return True when the user accepted: the element was
      *         updated in place, and an annotation or refcontent
      *         left empty was removed. False when cancelled.
@@ -204,7 +206,8 @@ public:
     static bool EditInlineElement(QWidget* Parent, const QString& Title,
                                   xmlNodePtr Element,
                                   const QString& ContainerName,
-                                  const DocDocument* Document);
+                                  const DocDocument* Document,
+                                  const QString& Placeholder);
 
     /**
      * @brief Creates the text editor.

@@ -528,6 +528,7 @@ FigureEditorDialog::FigureEditorDialog(QWidget* Parent) : QDialog(Parent)
     ToolRow->addStretch(1);
 
     _CaptionEdit = new QLineEdit(this);
+    _CaptionEdit->setPlaceholderText(tr("Caption of the figure"));
     _CaptionEdit->setReadOnly(true);
     // The caption holds formatted text, so the preview is
     // display-only and the button opens the inline editor.
@@ -544,6 +545,7 @@ FigureEditorDialog::FigureEditorDialog(QWidget* Parent) : QDialog(Parent)
     CaptionLayout->addWidget(_CaptionEdit, 1);
     CaptionLayout->addWidget(_EditCaptionButton);
     _AnchorEdit = new QLineEdit(this);
+    _AnchorEdit->setPlaceholderText(tr("Figure anchor for cross-references"));
     QFormLayout* Fields = new QFormLayout();
     Fields->addRow(tr("Caption:"), CaptionWidget);
     Fields->addRow(tr("Anchor:"), _AnchorEdit);
@@ -658,7 +660,8 @@ void FigureEditorDialog::OnEditCaption()
         return;
     }
     if (!TextEditor::EditInlineElement(this, tr("Edit Caption"), _NameNode,
-                                       QStringLiteral("name"), _Document)) {
+                                       QStringLiteral("name"), _Document,
+                                       tr("Caption of the figure"))) {
         return;
     }
     _CaptionEdit->setText(DocDocument::NodeText(_NameNode).trimmed());

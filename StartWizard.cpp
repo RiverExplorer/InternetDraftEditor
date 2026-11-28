@@ -498,8 +498,10 @@ AuthorPage::AuthorPage(QWidget* Parent)
     _NameEdit->setPlaceholderText(tr("Doug Royer"));
     _NameEdit->setToolTip(tr("The author's full name."));
     _OrganizationEdit = new QLineEdit(this);
+    _OrganizationEdit->setPlaceholderText(tr("Organization, if any"));
     _OrganizationEdit->setToolTip(tr("The author's organization, if any."));
     _EmailEdit = new QLineEdit(this);
+    _EmailEdit->setPlaceholderText(tr("Email address, if any"));
     _EmailEdit->setToolTip(tr("The author's email address, if any."));
 
     // The stored author information prefills the fields, so a
@@ -599,6 +601,7 @@ FolderPage::FolderPage(QWidget* Parent)
                    "file name is the draft name plus \".xml\"."));
 
     _FolderEdit = new QLineEdit(this);
+    _FolderEdit->setPlaceholderText(tr("Folder to save the draft in"));
     // The folder prefills with the folder last used to create a
     // draft (Bug 457); with nothing stored yet, the home folder
     // stays the default. The prefill tracker starts at this
