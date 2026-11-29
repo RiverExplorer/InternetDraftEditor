@@ -32,7 +32,7 @@ int main(int ArgCount, char* ArgValues[])
 {
     QApplication App(ArgCount, ArgValues);
     App.setApplicationName(QStringLiteral("InternetDraftsEditor"));
-    App.setApplicationVersion(QStringLiteral("1.1.0"));
+    App.setApplicationVersion(QStringLiteral("1.2.0"));
     App.setOrganizationName(QStringLiteral("RiverExplorer"));
 
     // The application used to be called ProtocolDocEditor, and

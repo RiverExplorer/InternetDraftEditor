@@ -13,7 +13,7 @@ CONFIG -= app_bundle
 
 TARGET = InternetDraftsEditor
 TEMPLATE = app
-VERSION = 1.1.0
+VERSION = 1.2.0
 
 # Windows-only: the exe's icon. The .ico sits next to this file.
 win32 {
