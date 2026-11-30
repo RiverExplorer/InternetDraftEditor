@@ -244,6 +244,23 @@ public:
     void RemoveSeriesInfoNode(int Index);
 
     /**
+     * @brief The <link> elements of the document, in file order.
+     * @return The <link> children of <rfc>.
+     */
+    QVector<xmlNodePtr> LinkNodes() const;
+
+    /**
+     * @brief Appends an empty <link> to <rfc>, before <front>.
+     */
+    void AddLinkNode();
+
+    /**
+     * @brief Removes one <link> node from <rfc>.
+     * @param Index The node to remove; out of range does nothing.
+     */
+    void RemoveLinkNode(int Index);
+
+    /**
      * @brief The <area> texts of <front>, in file order.
      * @return The areas.
      */
@@ -609,6 +626,18 @@ public:
      */
     static QString ReferenceLabel(xmlNodePtr Entry,
                                   const QString& DisplayName = QString());
+
+    /**
+     * @brief The display name for one anchor, from its displayreference.
+     *
+     * The first mapping for the anchor wins; a mapping with an
+     * empty display name counts as no mapping. The reference
+     * picker reads this, so the bibliography list shows what
+     * the reader sees (TCP for RFC793) instead of the anchor.
+     * @param Anchor The reference anchor.
+     * @return The "to" value, or empty when no mapping exists.
+     */
+    QString DisplayNameForAnchor(const QString& Anchor) const;
 
     /**
      * @brief The distinct texts that cite an anchor.
@@ -996,6 +1025,34 @@ public:
     QStringList PreservedContentDescriptions() const;
 
     /**
+     * @brief True when the document holds any deprecated element.
+     *
+     * Derived from DeprecatedItemDescriptions, so the two can
+     * never disagree.
+     * @return True when a deprecated element exists anywhere.
+     */
+    bool HasDeprecatedItems() const;
+
+    /**
+     * @brief The deprecated elements in the document, one description per item.
+     *
+     * The set is the editor's own legend list (LegendDialog.cpp:
+     * the LegendEntry rows with Deprecated true): facsimile, list,
+     * spanx, vspace, postamble, preamble, c, texttable, ttcol,
+     * format. Each description names the element and its file line,
+     * such as "Line 42: <facsimile> in <address>". The document
+     * is freshly loaded when the Open dialog shows these, so a
+     * node's line is its file line (as for PreservedContentDescriptions,
+     * Bug 561). Doug, 2026-11-29: on open, a document holding
+     * deprecated items tells the user and offers to save this list,
+     * with line numbers, to a text file; the items cannot be edited
+     * but are preserved on save.
+     * @return The descriptions, in document order; empty when there
+     *         are no deprecated elements.
+     */
+    QStringList DeprecatedItemDescriptions() const;
+
+    /**
      * @brief The comments and processing instructions in the document.
      *
      * Bugs 564/566: the File > Comments and Processing Instructions dialog
@@ -1141,6 +1198,10 @@ public:
 
     /**
      * @brief One attribute value of a node (xmlGetProp).
+     *
+     * A name carrying the "xml:" prefix (xml:base, xml:lang)
+     * is read through the namespace-aware xmlGetNsProp: the
+     * plain call finds nothing for a prefixed name (Bug 582).
      * @param Node The node, borrowed; null gives empty text.
      * @param Name The attribute name.
      * @return The value, or empty when absent.
@@ -1149,6 +1210,12 @@ public:
 
     /**
      * @brief Sets one attribute of a node (xmlSetProp).
+     *
+     * A name carrying the "xml:" prefix (xml:base, xml:lang)
+     * is written through the namespace-aware xmlSetNsProp and
+     * removed through xmlUnsetNsProp: the plain xmlUnsetProp
+     * removes nothing for a prefixed name (Bug 582). An empty
+     * value removes the attribute, prefixed or not.
      * @param Node The node, borrowed.
      * @param Name The attribute name.
      * @param Value The value; empty removes the attribute.
@@ -1158,6 +1225,11 @@ public:
 
     /**
      * @brief True when a node carries an attribute (xmlHasProp).
+     *
+     * A name carrying the "xml:" prefix (xml:base, xml:lang)
+     * is checked through the namespace-aware xmlHasNsProp:
+     * the plain call finds nothing for a prefixed name
+     * (Bug 582).
      * @param Node The node, borrowed.
      * @param Name The attribute name.
      * @return True when the attribute is present.

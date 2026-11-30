@@ -33,6 +33,7 @@
 #include <QMainWindow>
 #include <QList>
 #include <QPoint>
+#include <QPointer>
 #include <QProcess>
 #include <QString>
 #include <QStringList>
@@ -285,17 +286,63 @@ private slots:
      * A new reference makes the entry in the named list (an
      * xi:include for an RFC number, a placeholder entry otherwise)
      * and cites it; an internal reference gives the picked target
-     * an anchor when it has none, then cites it. The editor that
-     * asked gets the cross-reference marker.
+     * an anchor when it has none, then cites it; an internal
+     * section reference does the same, then asks which form the
+     * cross-reference takes. The editor that asked gets the
+     * cross-reference marker.
      * @param Editor The text editor that asked, borrowed.
-     * @param Action NewReferenceAction or InternalReferenceAction.
-     * @param Target The internal target element, for InternalReferenceAction.
+     * @param Action NewReferenceAction, InternalReferenceAction,
+     *        or InternalSectionXrefAction.
+     * @param Target The internal target element, for the internal actions.
      * @param Anchor The reference anchor, for NewReferenceAction.
      * @param ListName The nested list name, for NewReferenceAction.
      */
     void HandleMakeReference(TextEditor* Editor, int Action,
                              xmlNodePtr Target, const QString& Anchor,
                              const QString& ListName);
+
+    /**
+     * @brief Gives a target its anchor when it has none, and returns it.
+     *
+     * An anchor already on the target is returned as it stands.
+     * Otherwise one is derived from the target's title (a
+     * section's title, or a figure or table's name), made unique
+     * in the document with a numeric suffix when the derived
+     * form is taken, and stored on the target. The document is
+     * marked modified when an anchor is stored.
+     * @param Target The target element, borrowed.
+     * @return The anchor now on the target.
+     */
+    QString EnsureTargetAnchor(xmlNodePtr Target);
+
+    /**
+     * @brief Adds a reference entry to a list, from the Reference menu.
+     *
+     * Asks for the anchor first (an entry with no anchor cannot
+     * save), refuses an anchor another entry or included
+     * reference already provides, creates the entry, and shows
+     * it in the outline so the entry form opens for it. A list
+     * holding nested lists takes no entries. Cancelling leaves
+     * the document untouched.
+     * @param Group The reference list, borrowed.
+     * @param GroupPath The list's dotted path, for the outline selection.
+     * @return The new entry's anchor, or empty when nothing was added.
+     */
+    QString AddReferenceEntryToGroup(xmlNodePtr Group,
+                                     const QString& GroupPath);
+
+    /**
+     * @brief Carries out an add-reference request from a text editor.
+     *
+     * The Reference menu's "Add new reference..." row: asks
+     * which list the entry goes in, adds it there through
+     * AddReferenceEntryToGroup (which opens the entry form for
+     * it), and hands the new anchor back through AnchorOut so
+     * the editor can cite it. Cancelling leaves AnchorOut empty
+     * and the document untouched.
+     * @param AnchorOut Set to the new entry's anchor, or left empty.
+     */
+    void HandleAddReferenceRequested(QString* AnchorOut);
 
     /**
      * @brief Reloads an editor from the model, keeping the cursor.
@@ -715,6 +762,22 @@ private slots:
     void OnDocumentSeriesChanged();
 
     /**
+     * @brief Adds a link row to the document.
+     */
+    void OnAddDocumentLink();
+
+    /**
+     * @brief Removes the selected link row from the document.
+     */
+    void OnRemoveDocumentLink();
+
+    /**
+     * @brief Writes the edited document link rows into the
+     *        document.
+     */
+    void OnDocumentLinksChanged();
+
+    /**
      * @brief Opens the inline editor for the note's name.
      *
      * The note's <name> holds formatted text; the form shows
@@ -837,6 +900,22 @@ private slots:
      * unchecked box removes the attribute (schema default).
      */
     void OnSectionRemoveInRFCChanged();
+
+    /**
+     * @brief Writes the shown section's xml:base attribute.
+     *
+     * Bug 363: the trimmed field text is written; an empty
+     * field removes the attribute.
+     */
+    void OnSectionXmlBaseEdited();
+
+    /**
+     * @brief Writes the shown section's xml:lang attribute.
+     *
+     * Bug 363: the trimmed field text is written; an empty
+     * field removes the attribute.
+     */
+    void OnSectionXmlLangEdited();
 
     /**
      * @brief Writes the edited section body into the document.
@@ -1208,6 +1287,23 @@ private:
     bool SaveToFile(const QString& Path);
 
     /**
+     * @brief Writes the deprecated-items list to a text file.
+     *
+     * One item per line, with its element name and its line number
+     * in the source file, under a short header naming the draft and
+     * saying the items cannot be edited but will be preserved on
+     * save, so the file is usable on its own as a work list.
+     * Doug, 2026-11-29: on open, a document holding deprecated
+     * items offers to save this list to a text file.
+     * @param FileName The text file to write.
+     * @param DraftPath The draft the list is about.
+     * @param Items The deprecated-item descriptions, in document order.
+     * @return True when the file was written.
+     */
+    bool SaveDeprecatedList(const QString& FileName, const QString& DraftPath,
+                            const QStringList& Items);
+
+    /**
      * @brief Returns the remembered xml2rfc program path.
      * @return The path, or "xml2rfc" when none is remembered.
      */
@@ -1377,6 +1473,8 @@ private:
     QCheckBox* _SectionNumberedCheck;
     QComboBox* _SectionTocCombo;
     QCheckBox* _SectionRemoveInRFC;
+    QLineEdit* _SectionXmlBaseEdit;
+    QLineEdit* _SectionXmlLangEdit;
     TextEditor* _SectionBodyEdit;
     QLabel* _SectionPreservedLabel;
     QLabel* _SectionRequiredLabel;
@@ -1425,6 +1523,7 @@ private:
     QLabel* _SettingsTitleBreaksLabel;
     QTableWidget* _SettingsSeriesTable;
     QLabel* _SettingsSeriesNoteLabel;
+    QTableWidget* _SettingsLinksTable;
     QPlainTextEdit* _SettingsAreasEdit;
     QPlainTextEdit* _SettingsWorkgroupsEdit;
     QPlainTextEdit* _SettingsKeywordsEdit;
@@ -1474,6 +1573,12 @@ private:
     QDialog* _ValidateDialog;
     QPlainTextEdit* _ValidateLog;
     QPushButton* _ValidateCloseButton;
+
+    // The Bibliography window (Bug 585): modeless, so the main
+    // window stays usable while it is open. A QPointer, so it
+    // goes null by itself when the dialog deletes itself on
+    // close (WA_DeleteOnClose); a raw pointer would dangle.
+    QPointer<QDialog> _BibliographyDialog;
 
     // Checks GitHub for a newer release: on startup (at most
     // once every 7 days) and from Help > Check for Updates.

@@ -141,6 +141,87 @@ static const xmlChar* XmlChars(const char* Text)
 }
 
 /**
+ * @brief The predefined XML namespace of a node.
+ *
+ * libxml2 stores xml:base and xml:lang under the XML
+ * namespace, so the plain xmlGetProp/xmlSetProp/xmlUnsetProp
+ * calls behind DocDocument::NodeAttribute and
+ * DocDocument::SetNodeAttribute do not match them by their
+ * prefixed names: reading "xml:base" gives empty text, and
+ * clearing one leaves the attribute in place (verified
+ * against the system libxml2 with a C probe). The
+ * namespace-aware calls below are the ones that read,
+ * write, and remove them.
+ * @param Node The node, borrowed; null gives nullptr.
+ * @return The XML namespace, or nullptr when the node has none.
+ */
+static xmlNsPtr XmlNamespace(xmlNodePtr Node)
+{
+    if (Node == nullptr || Node->doc == nullptr) {
+        return nullptr;
+    }
+    return xmlSearchNsByHref(Node->doc, Node,
+                             XmlChars("http://www.w3.org/XML/1998/namespace"));
+}
+
+/**
+ * @brief One xml: attribute value of a node.
+ * @param Node The node, borrowed; null gives empty text.
+ * @param Name The prefixed name ("xml:base" or "xml:lang").
+ * @return The value, or empty when absent.
+ */
+static QString XmlAttribute(xmlNodePtr Node, const char* Name)
+{
+    if (Node == nullptr || Name == nullptr) {
+        return QString();
+    }
+    // The local part follows the "xml:" prefix.
+    const char* LocalName = Name + 4;
+    xmlNsPtr Namespace = XmlNamespace(Node);
+    if (Namespace == nullptr) {
+        return DocDocument::NodeAttribute(Node, LocalName);
+    }
+    xmlChar* Value = xmlGetNsProp(Node, XmlChars(LocalName), Namespace->href);
+    if (Value == nullptr) {
+        return QString();
+    }
+    QString Text =
+        QString::fromUtf8(reinterpret_cast<const char*>(Value));
+    xmlFree(Value);
+    return Text;
+}
+
+/**
+ * @brief Sets one xml: attribute of a node; empty removes it.
+ * @param Node The node, borrowed; null does nothing.
+ * @param Name The prefixed name ("xml:base" or "xml:lang").
+ * @param Value The value; empty removes the attribute.
+ */
+static void SetXmlAttribute(xmlNodePtr Node, const char* Name,
+                            const QString& Value)
+{
+    if (Node == nullptr || Name == nullptr) {
+        return;
+    }
+    // The local part follows the "xml:" prefix.
+    const char* LocalName = Name + 4;
+    xmlNsPtr Namespace = XmlNamespace(Node);
+    if (Namespace == nullptr) {
+        if (!Value.isEmpty()) {
+            DocDocument::SetNodeAttribute(Node, Name, Value);
+        }
+        return;
+    }
+    if (Value.isEmpty()) {
+        xmlUnsetNsProp(Node, Namespace, XmlChars(LocalName));
+        return;
+    }
+    QByteArray ValueUtf8 = Value.toUtf8();
+    xmlSetNsProp(Node, Namespace, XmlChars(LocalName),
+                 reinterpret_cast<const xmlChar*>(ValueUtf8.constData()));
+}
+
+/**
  * @brief Builds free-form postal lines from the structured parts.
  *
  * The non-empty parts join in writer order: post office box,
@@ -741,7 +822,9 @@ static QVector<xmlNodePtr> DisplayReferenceNodes(DocDocument& Document)
  * @brief The display name for one anchor, from its displayreference.
  *
  * The first mapping for the anchor wins; a mapping with an
- * empty display name counts as no mapping.
+ * empty display name counts as no mapping. The mapping lives
+ * on DocDocument, so this only forwards to it: one
+ * implementation, read wherever the name is shown.
  * @param Document The document.
  * @param Anchor The reference anchor.
  * @return The "to" value, or empty when no mapping exists.
@@ -749,17 +832,7 @@ static QVector<xmlNodePtr> DisplayReferenceNodes(DocDocument& Document)
 static QString DisplayNameForAnchor(DocDocument& Document,
                                     const QString& Anchor)
 {
-    QString Wanted = Anchor.trimmed();
-    if (Wanted.isEmpty()) {
-        return QString();
-    }
-    for (xmlNodePtr Node : DisplayReferenceNodes(Document)) {
-        if (DocDocument::NodeAttribute(Node, "target").trimmed() ==
-            Wanted) {
-            return DocDocument::NodeAttribute(Node, "to").trimmed();
-        }
-    }
-    return QString();
+    return Document.DisplayNameForAnchor(Anchor);
 }
 
 /**
@@ -1159,6 +1232,8 @@ MainWindow::MainWindow(QWidget* Parent)
     , _SectionNumberedCheck(nullptr)
     , _SectionTocCombo(nullptr)
     , _SectionRemoveInRFC(nullptr)
+    , _SectionXmlBaseEdit(nullptr)
+    , _SectionXmlLangEdit(nullptr)
     , _SectionBodyEdit(nullptr)
     , _SectionPreservedLabel(nullptr)
     , _SectionRequiredLabel(nullptr)
@@ -1207,6 +1282,7 @@ MainWindow::MainWindow(QWidget* Parent)
     , _SettingsTitleBreaksLabel(nullptr)
     , _SettingsSeriesTable(nullptr)
     , _SettingsSeriesNoteLabel(nullptr)
+    , _SettingsLinksTable(nullptr)
     , _SettingsAreasEdit(nullptr)
     , _SettingsWorkgroupsEdit(nullptr)
     , _SettingsKeywordsEdit(nullptr)
@@ -1248,6 +1324,7 @@ MainWindow::MainWindow(QWidget* Parent)
     , _ValidateDialog(nullptr)
     , _ValidateLog(nullptr)
     , _ValidateCloseButton(nullptr)
+    , _BibliographyDialog(nullptr)
     , _UpdateChecker(nullptr)
 {
     EnsureSchemasInstalled();
@@ -1617,13 +1694,33 @@ MainWindow::MainWindow(QWidget* Parent)
             [this](int Action, xmlNodePtr Target, const QString& Anchor, const QString& ListName) {
                 HandleMakeReference(_AbstractEdit, Action, Target, Anchor, ListName);
             });
+    connect(_AbstractEdit, &TextEditor::AddReferenceRequested, this,
+            [this](QString* AnchorOut) {
+                HandleAddReferenceRequested(AnchorOut);
+            });
     connect(_AbstractEdit, &TextEditor::AnchorChangeRequested, this,
             [this](const QString& OldAnchor, const QString& NewAnchor,
                    int FirstBlockPos, bool IsSourceCode,
                    const QString& PartKind) {
                 auto SetAnchor = [this, FirstBlockPos, IsSourceCode,
                                   PartKind](const QString& Value) {
-                    if (!PartKind.isEmpty()) {
+                    if (PartKind == QLatin1String("item")) {
+                        // Bug 580: a list item's anchor, not the
+                        // list's own anchor.
+                        _AbstractEdit->SetListItemAnchor(FirstBlockPos,
+                                                         Value);
+                    } else if (PartKind == QLatin1String("aside") ||
+                               PartKind == QLatin1String("blockquote")) {
+                        // Bugs 360/361: an aside's or blockquote's
+                        // anchor, not a table part's.
+                        _AbstractEdit->SetContainerAnchor(FirstBlockPos,
+                                                          PartKind, Value);
+                    } else if (PartKind == QLatin1String("contact")) {
+                        // Bug 367: a contact's anchor, not a table
+                        // part's.
+                        _AbstractEdit->SetContactAnchor(FirstBlockPos,
+                                                        Value);
+                    } else if (!PartKind.isEmpty()) {
                         _AbstractEdit->SetTablePartAnchor(FirstBlockPos,
                                                           PartKind, Value);
                     } else {
@@ -1744,6 +1841,18 @@ MainWindow::MainWindow(QWidget* Parent)
     _SectionRemoveInRFC->setToolTip(tr("Check to leave this section out of the published RFC."));
     connect(_SectionRemoveInRFC, &QCheckBox::toggled,
             this, &MainWindow::OnSectionRemoveInRFCChanged);
+    // Bug 363: the section's xml:base and xml:lang
+    // attributes, below the Bug 562 controls. Each commits
+    // when editing finishes, and clearing a field removes
+    // the attribute.
+    _SectionXmlBaseEdit = new QLineEdit(SectionPageWidget);
+    _SectionXmlBaseEdit->setPlaceholderText(tr("Base URI for relative references"));
+    _SectionXmlBaseEdit->setToolTip(tr("The base URI for relative references in this section."));
+    connect(_SectionXmlBaseEdit, &QLineEdit::editingFinished, this, &MainWindow::OnSectionXmlBaseEdited);
+    _SectionXmlLangEdit = new QLineEdit(SectionPageWidget);
+    _SectionXmlLangEdit->setPlaceholderText(tr("Language code, e.g. en"));
+    _SectionXmlLangEdit->setToolTip(tr("The language of this section, as a language code."));
+    connect(_SectionXmlLangEdit, &QLineEdit::editingFinished, this, &MainWindow::OnSectionXmlLangEdited);
     _SectionBodyEdit = new TextEditor(SectionPageWidget);
     _SectionBodyEdit->SetSpellChecker(_SpellChecker.get());
     _SectionBodyEdit->SetDocument(&_Document);
@@ -1754,15 +1863,36 @@ MainWindow::MainWindow(QWidget* Parent)
             [this](int Action, xmlNodePtr Target, const QString& Anchor, const QString& ListName) {
                 HandleMakeReference(_SectionBodyEdit, Action, Target, Anchor, ListName);
             });
+    connect(_SectionBodyEdit, &TextEditor::AddReferenceRequested, this,
+            [this](QString* AnchorOut) {
+                HandleAddReferenceRequested(AnchorOut);
+            });
     connect(_SectionBodyEdit, &TextEditor::AnchorChangeRequested, this,
             [this](const QString& OldAnchor, const QString& NewAnchor,
                    int FirstBlockPos, bool IsSourceCode,
                    const QString& PartKind) {
                 auto SetAnchor = [this, FirstBlockPos, IsSourceCode,
                                   PartKind](const QString& Value) {
-                    if (!PartKind.isEmpty()) {
-                        _SectionBodyEdit->SetTablePartAnchor(FirstBlockPos,
+                    if (PartKind == QLatin1String("item")) {
+                        // Bug 580: a list item's anchor, not the
+                        // list's own anchor.
+                        _SectionBodyEdit->SetListItemAnchor(FirstBlockPos,
+                                                            Value);
+                    } else if (PartKind == QLatin1String("aside") ||
+                               PartKind == QLatin1String("blockquote")) {
+                        // Bugs 360/361: an aside's or blockquote's
+                        // anchor, not a table part's.
+                        _SectionBodyEdit->SetContainerAnchor(FirstBlockPos,
                                                              PartKind, Value);
+                    } else if (PartKind == QLatin1String("contact")) {
+                        // Bug 367: a contact's anchor, not a table
+                        // part's.
+                        _SectionBodyEdit->SetContactAnchor(FirstBlockPos,
+                                                           Value);
+                    } else if (!PartKind.isEmpty()) {
+                        _SectionBodyEdit->SetTablePartAnchor(FirstBlockPos,
+                                                             PartKind,
+                                                             Value);
                     } else {
                         _SectionBodyEdit->SetElementAnchor(FirstBlockPos,
                                                            IsSourceCode,
@@ -1838,6 +1968,10 @@ MainWindow::MainWindow(QWidget* Parent)
     SectionTocLayout->addWidget(_SectionTocCombo, 1);
     SectionLayout->addWidget(SectionTocWidget);
     SectionLayout->addWidget(_SectionRemoveInRFC);
+    SectionLayout->addWidget(new QLabel(tr("Xml:base:"), SectionPageWidget));
+    SectionLayout->addWidget(_SectionXmlBaseEdit);
+    SectionLayout->addWidget(new QLabel(tr("Xml:lang:"), SectionPageWidget));
+    SectionLayout->addWidget(_SectionXmlLangEdit);
     SectionLayout->addWidget(_SectionRequiredLabel);
     SectionLayout->addWidget(new QLabel(tr("Body:"), SectionPageWidget));
     SectionLayout->addWidget(_SectionBodyEdit);
@@ -2270,6 +2404,26 @@ MainWindow::MainWindow(QWidget* Parent)
         tr("A row named Internet-Draft gets its value from the draft name."),
         SettingsPageWidget);
     _SettingsSeriesNoteLabel->setWordWrap(true);
+    _SettingsLinksTable = new QTableWidget(SettingsPageWidget);
+    _SettingsLinksTable->setColumnCount(4);
+    _SettingsLinksTable->setHorizontalHeaderLabels(
+        {tr("Href"), tr("Rel"), tr("Xml:base"), tr("Xml:lang")});
+    _SettingsLinksTable->horizontalHeader()->setStretchLastSection(true);
+    _SettingsLinksTable->setToolTip(
+        tr("The external resources this draft links to, such as a style "
+           "sheet or a canonical copy."));
+    connect(_SettingsLinksTable, &QTableWidget::cellChanged,
+            this, &MainWindow::OnDocumentLinksChanged);
+    QPushButton* AddDocumentLinkButton =
+        new QPushButton(tr("Add Link"), SettingsPageWidget);
+    AddDocumentLinkButton->setToolTip(tr("Add a link row."));
+    connect(AddDocumentLinkButton, &QPushButton::clicked,
+            this, &MainWindow::OnAddDocumentLink);
+    QPushButton* RemoveDocumentLinkButton =
+        new QPushButton(tr("Remove Link"), SettingsPageWidget);
+    RemoveDocumentLinkButton->setToolTip(tr("Remove the selected link row."));
+    connect(RemoveDocumentLinkButton, &QPushButton::clicked,
+            this, &MainWindow::OnRemoveDocumentLink);
     _SettingsAreasEdit = new QPlainTextEdit(SettingsPageWidget);
     _SettingsAreasEdit->setPlaceholderText(tr("One area per line"));
     _SettingsAreasEdit->setToolTip(tr("One area per line."));
@@ -2326,13 +2480,33 @@ MainWindow::MainWindow(QWidget* Parent)
             [this](int Action, xmlNodePtr Target, const QString& Anchor, const QString& ListName) {
                 HandleMakeReference(_SettingsNoteEdit, Action, Target, Anchor, ListName);
             });
+    connect(_SettingsNoteEdit, &TextEditor::AddReferenceRequested, this,
+            [this](QString* AnchorOut) {
+                HandleAddReferenceRequested(AnchorOut);
+            });
     connect(_SettingsNoteEdit, &TextEditor::AnchorChangeRequested, this,
             [this](const QString& OldAnchor, const QString& NewAnchor,
                    int FirstBlockPos, bool IsSourceCode,
                    const QString& PartKind) {
                 auto SetAnchor = [this, FirstBlockPos, IsSourceCode,
                                   PartKind](const QString& Value) {
-                    if (!PartKind.isEmpty()) {
+                    if (PartKind == QLatin1String("item")) {
+                        // Bug 580: a list item's anchor, not the
+                        // list's own anchor.
+                        _SettingsNoteEdit->SetListItemAnchor(FirstBlockPos,
+                                                             Value);
+                    } else if (PartKind == QLatin1String("aside") ||
+                               PartKind == QLatin1String("blockquote")) {
+                        // Bugs 360/361: an aside's or blockquote's
+                        // anchor, not a table part's.
+                        _SettingsNoteEdit->SetContainerAnchor(FirstBlockPos,
+                                                              PartKind, Value);
+                    } else if (PartKind == QLatin1String("contact")) {
+                        // Bug 367: a contact's anchor, not a table
+                        // part's.
+                        _SettingsNoteEdit->SetContactAnchor(FirstBlockPos,
+                                                            Value);
+                    } else if (!PartKind.isEmpty()) {
                         _SettingsNoteEdit->SetTablePartAnchor(FirstBlockPos,
                                                               PartKind,
                                                               Value);
@@ -2619,6 +2793,10 @@ MainWindow::MainWindow(QWidget* Parent)
     SettingsSeriesButtons->addWidget(AddDocumentSeriesButton);
     SettingsSeriesButtons->addWidget(RemoveDocumentSeriesButton);
     SettingsSeriesButtons->addStretch(1);
+    QHBoxLayout* SettingsLinksButtons = new QHBoxLayout();
+    SettingsLinksButtons->addWidget(AddDocumentLinkButton);
+    SettingsLinksButtons->addWidget(RemoveDocumentLinkButton);
+    SettingsLinksButtons->addStretch(1);
     QVBoxLayout* SettingsLayout = new QVBoxLayout(SettingsPageWidget);
     SettingsLayout->addWidget(DocumentGroup);
     SettingsLayout->addLayout(SettingsTitleLayout);
@@ -2627,6 +2805,9 @@ MainWindow::MainWindow(QWidget* Parent)
     SettingsLayout->addWidget(_SettingsSeriesTable);
     SettingsLayout->addLayout(SettingsSeriesButtons);
     SettingsLayout->addWidget(_SettingsSeriesNoteLabel);
+    SettingsLayout->addWidget(new QLabel(tr("Links:"), SettingsPageWidget));
+    SettingsLayout->addWidget(_SettingsLinksTable);
+    SettingsLayout->addLayout(SettingsLinksButtons);
     SettingsLayout->addWidget(new QLabel(tr("Areas (one per line):"), SettingsPageWidget));
     SettingsLayout->addWidget(_SettingsAreasEdit);
     SettingsLayout->addWidget(new QLabel(tr("Workgroups (one per line):"), SettingsPageWidget));
@@ -2772,6 +2953,28 @@ void MainWindow::SetDocument(const DocDocument& Document, const QString& FilePat
     UpdateViewButtons();
 }
 
+bool MainWindow::SaveDeprecatedList(const QString& FileName,
+                                    const QString& DraftPath,
+                                    const QStringList& Items)
+{
+    QFile File{FileName};
+    if (!File.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return false;
+    }
+    QTextStream Stream{&File};
+    Stream << tr("Deprecated items in %1\n")
+                  .arg(QFileInfo(DraftPath).fileName());
+    Stream << tr("%1 item(s). These cannot be edited in this version of %2, "
+                 "but they will be preserved when you save.\n")
+                  .arg(Items.size())
+                  .arg(QCoreApplication::applicationName());
+    Stream << QStringLiteral("\n");
+    for (const QString& Item : Items) {
+        Stream << Item << QStringLiteral("\n");
+    }
+    return true;
+}
+
 void MainWindow::OpenDraftFile(const QString& Path)
 {
     DocDocument Loaded;
@@ -2821,6 +3024,61 @@ void MainWindow::OpenDraftFile(const QString& Path)
     SetModified(false);
     RebuildOutline();
     statusBar()->showMessage(tr("Opened %1.").arg(Path));
+    // Deprecated items (Doug, 2026-11-29): a document holding
+    // deprecated elements tells the user on open and offers to
+    // save the list, with line numbers, to a text file, so they
+    // can work from it. The items cannot be edited, but they are
+    // preserved on save. This dialog runs before the
+    // preserved-content dialog: it asks a question (save the
+    // list?), and the preserved dialog is only information.
+    // Declining (or cancelling the save, or a failed write)
+    // still gets the cannot-edit-but-preserved message, then
+    // the open moves on. A successful save needs no extra
+    // message: picking the file in the save dialog is the
+    // confirmation, and the saved list carries the same note
+    // in its header.
+    QStringList Deprecated = _Document.DeprecatedItemDescriptions();
+    if (!Deprecated.isEmpty()) {
+        const int ShownLimit = 20;
+        QStringList Shown = Deprecated.mid(0, ShownLimit);
+        if (Deprecated.size() > ShownLimit) {
+            Shown.append(tr("... and %1 more.")
+                             .arg(Deprecated.size() - ShownLimit));
+        }
+        QMessageBox::StandardButton Answer = QMessageBox::question(
+            this, tr("Deprecated items"),
+            tr("This document contains %1 deprecated item(s). Would you "
+               "like to save the list, with line numbers, to a text file "
+               "so you can work from it?\n%2")
+                .arg(Deprecated.size())
+                .arg(Shown.join(QStringLiteral("\n"))),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        bool Saved = false;
+        if (Answer == QMessageBox::Yes) {
+            QString DefaultName =
+                QFileInfo(Path).completeBaseName() +
+                QStringLiteral("-deprecated.txt");
+            QString DefaultPath =
+                QFileInfo(Path).absolutePath() + QLatin1Char('/') + DefaultName;
+            QString FileName = QFileDialog::getSaveFileName(
+                this, tr("Save deprecated-items list"), DefaultPath,
+                tr("Text files (*.txt)"));
+            if (!FileName.isEmpty()) {
+                Saved = SaveDeprecatedList(FileName, Path, Deprecated);
+                if (!Saved) {
+                    QMessageBox::warning(
+                        this, tr("Deprecated items"),
+                        tr("Could not save the list to %1.").arg(FileName));
+                }
+            }
+        }
+        if (!Saved) {
+            QMessageBox::information(
+                this, tr("Deprecated items"),
+                tr("The deprecated items cannot be edited in this version, "
+                   "but they will be preserved when you save."));
+        }
+    }
     QStringList Notes;
     QStringList Preserved = _Document.PreservedContentDescriptions();
     if (!Preserved.isEmpty()) {
@@ -4020,20 +4278,35 @@ static QString BibliographyAddressForAdd(const QString& Text)
 
 void MainWindow::OnBibliography()
 {
-    QDialog Dialog(this);
-    Dialog.setWindowTitle(tr("Bibliography"));
-    Dialog.resize(920, 460);
+    // Already open: bring the existing window forward instead
+    // of opening a second one (Bug 585: the Bibliography
+    // window is modeless, so it can still be open when the
+    // menu is used again).
+    if (_BibliographyDialog != nullptr) {
+        _BibliographyDialog->raise();
+        _BibliographyDialog->activateWindow();
+        return;
+    }
+    // Modeless (Bug 585): on the heap, shown with show(), and
+    // deleting itself on close (WA_DeleteOnClose), so the main
+    // window stays usable while it is open. The QPointer above
+    // goes null by itself when the dialog deletes itself.
+    QDialog* Dialog = new QDialog(this);
+    Dialog->setAttribute(Qt::WA_DeleteOnClose);
+    _BibliographyDialog = Dialog;
+    Dialog->setWindowTitle(tr("Bibliography"));
+    Dialog->resize(920, 460);
 
-    QLabel* LocationLabel = new QLabel(tr("Cache location:"), &Dialog);
-    QLineEdit* LocationEdit = new QLineEdit(_BibCache.Location(), &Dialog);
+    QLabel* LocationLabel = new QLabel(tr("Cache location:"), Dialog);
+    QLineEdit* LocationEdit = new QLineEdit(_BibCache.Location(), Dialog);
     LocationEdit->setReadOnly(true);
-    QPushButton* BrowseButton = new QPushButton(tr("Browse..."), &Dialog);
+    QPushButton* BrowseButton = new QPushButton(tr("Browse..."), Dialog);
     QHBoxLayout* LocationLayout = new QHBoxLayout();
     LocationLayout->addWidget(LocationLabel);
     LocationLayout->addWidget(LocationEdit, 1);
     LocationLayout->addWidget(BrowseButton);
 
-    QTableWidget* Table = new QTableWidget(&Dialog);
+    QTableWidget* Table = new QTableWidget(Dialog);
     Table->setColumnCount(5);
     Table->setHorizontalHeaderLabels(QStringList()
         << tr("Reference") << tr("Target") << tr("Source")
@@ -4041,6 +4314,12 @@ void MainWindow::OnBibliography()
     Table->setSelectionBehavior(QAbstractItemView::SelectRows);
     Table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     Table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    // The list sorts when a column header is clicked (Bug 587):
+    // clicking a header sorts by that column, clicking it again
+    // reverses the sort. The header stays clickable (the
+    // default), and the list starts in cache order until the
+    // user clicks a header.
+    Table->setSortingEnabled(true);
     // The Reference title wraps in its column and the Source address
     // wraps too, so both stay readable instead of being cut off at the
     // column edge; the short columns fit their content, and the
@@ -4066,7 +4345,29 @@ void MainWindow::OnBibliography()
     // that is a citation of this entry all the same (Bug 495:
     // RFC793 is cited from the manual entry, with no include,
     // and its Target stayed blank until this was counted).
-    auto FillTable = [&]() {
+    // When the document cites none of the anchors the entry
+    // provides, the Target shows the anchor the entry is known
+    // by instead of staying blank (Bug 583: a cached entry the
+    // document does not cite yet showed an empty Target even
+    // though its anchor was known — the Insert field already
+    // prefilled it). Only when there is genuinely no anchor at
+    // all does the Target stay empty.
+    // The handlers below are stored in connections that outlive
+    // this function (Bug 585: the window is modeless, so this
+    // function returns while it is still open), so every one
+    // captures by value — the widgets it touches as pointers,
+    // this for the members — never by reference: a [&] capture
+    // would read this function's dead stack frame the first
+    // time a button was clicked. The two helpers inside the
+    // Insert handler below are the exception: they run
+    // synchronously inside the click, so [&] there is safe.
+    auto FillTable = [this, Table]() {
+        // Sorting stays off while the rows are added, so the list
+        // is populated in cache order and not re-sorted part-way
+        // through; it is turned back on at the end (Bug 587). No
+        // sortByColumn here: the initial order stays cache order
+        // until the user clicks a header.
+        Table->setSortingEnabled(false);
         Table->setRowCount(0);
         QStringList Cited;
         CollectCitedTargets(_Document.RfcNode(), Cited);
@@ -4099,6 +4400,24 @@ void MainWindow::OnBibliography()
                     break;
                 }
             }
+            if (Target.isEmpty()) {
+                // No cited anchor: show the anchor the entry is
+                // known by instead of leaving the Target blank
+                // (Bug 583). The entry's own anchor first, then
+                // the first anchor it provides. When there is no
+                // anchor anywhere, the Target stays empty — no
+                // anchor is invented.
+                if (!Entry.Anchor.isEmpty()) {
+                    Target = Entry.Anchor;
+                } else {
+                    for (const QString& Anchor : Provided) {
+                        if (!Anchor.isEmpty()) {
+                            Target = Anchor;
+                            break;
+                        }
+                    }
+                }
+            }
             Table->setItem(Row, 1, new QTableWidgetItem(Target));
             QTableWidgetItem* SourceItem = new QTableWidgetItem(Entry.Url);
             SourceItem->setToolTip(Entry.Url);
@@ -4109,41 +4428,49 @@ void MainWindow::OnBibliography()
         }
         // Wrapped titles and addresses grow their rows to fit.
         Table->resizeRowsToContents();
+        Table->setSortingEnabled(true);
     };
     FillTable();
 
-    QLabel* StatusLabel = new QLabel(&Dialog);
+    QLabel* StatusLabel = new QLabel(Dialog);
     StatusLabel->setWordWrap(true);
 
-    QLabel* AddLabel = new QLabel(tr("Add:"), &Dialog);
-    QLineEdit* AddEdit = new QLineEdit(&Dialog);
+    QLabel* AddLabel = new QLabel(tr("Add:"), Dialog);
+    QLineEdit* AddEdit = new QLineEdit(Dialog);
     AddEdit->setPlaceholderText(
         tr("RFC number, for example 2119, or a bibliography address"));
-    QPushButton* AddButton = new QPushButton(tr("Add"), &Dialog);
+    QPushButton* AddButton = new QPushButton(tr("Add"), Dialog);
     AddButton->setToolTip(
         tr("Fetch the reference and add it to the cache. An RFC "
            "number is looked up at bib.ietf.org; any other "
            "bibliography address is fetched as typed."));
+    QPushButton* ImportButton =
+        new QPushButton(tr("Import from document..."), Dialog);
+    ImportButton->setToolTip(
+        tr("Add a reference from this document to the cache. Only "
+           "a reference written out in the document itself can be "
+           "imported; an included reference is already fetched."));
     QHBoxLayout* AddLayout = new QHBoxLayout();
     AddLayout->addWidget(AddLabel);
     AddLayout->addWidget(AddEdit, 1);
     AddLayout->addWidget(AddButton);
+    AddLayout->addWidget(ImportButton);
 
     // Insert: pick a cached entry and put it in the document (Bug 495).
     // The target name is prefilled with the entry's anchor when a row
     // is picked, and can be changed to any other anchor the entry
     // provides. The radios pick which list the include goes into.
-    QLabel* InsertLabel = new QLabel(tr("Insert:"), &Dialog);
-    QLineEdit* TargetEdit = new QLineEdit(&Dialog);
+    QLabel* InsertLabel = new QLabel(tr("Insert:"), Dialog);
+    QLineEdit* TargetEdit = new QLineEdit(Dialog);
     TargetEdit->setPlaceholderText(tr("Name to cite this entry by"));
     TargetEdit->setToolTip(
         tr("The name this document will cite the entry by."));
     QRadioButton* NormativeButton =
-        new QRadioButton(tr("Normative"), &Dialog);
+        new QRadioButton(tr("Normative"), Dialog);
     QRadioButton* InformativeButton =
-        new QRadioButton(tr("Informative"), &Dialog);
+        new QRadioButton(tr("Informative"), Dialog);
     InformativeButton->setChecked(true);
-    QPushButton* InsertButton = new QPushButton(tr("Insert"), &Dialog);
+    QPushButton* InsertButton = new QPushButton(tr("Insert"), Dialog);
     InsertButton->setToolTip(
         tr("Add the selected entry to the References list and cite it "
            "at the cursor."));
@@ -4155,15 +4482,15 @@ void MainWindow::OnBibliography()
     InsertLayout->addWidget(InformativeButton);
     InsertLayout->addWidget(InsertButton);
 
-    QPushButton* RefreshButton = new QPushButton(tr("Refresh"), &Dialog);
+    QPushButton* RefreshButton = new QPushButton(tr("Refresh"), Dialog);
     RefreshButton->setToolTip(
         tr("Fetch the selected entries again. Only matters for "
            "Internet-Drafts; an RFC never changes."));
-    QPushButton* DeleteButton = new QPushButton(tr("Delete"), &Dialog);
+    QPushButton* DeleteButton = new QPushButton(tr("Delete"), Dialog);
     DeleteButton->setToolTip(tr("Delete the selected entries."));
-    QPushButton* ClearButton = new QPushButton(tr("Clear All"), &Dialog);
+    QPushButton* ClearButton = new QPushButton(tr("Clear All"), Dialog);
     ClearButton->setToolTip(tr("Delete every cached entry."));
-    QPushButton* CloseButton = new QPushButton(tr("Close"), &Dialog);
+    QPushButton* CloseButton = new QPushButton(tr("Close"), Dialog);
     QHBoxLayout* ButtonLayout = new QHBoxLayout();
     ButtonLayout->addWidget(RefreshButton);
     ButtonLayout->addWidget(DeleteButton);
@@ -4171,7 +4498,7 @@ void MainWindow::OnBibliography()
     ButtonLayout->addStretch(1);
     ButtonLayout->addWidget(CloseButton);
 
-    QVBoxLayout* Layout = new QVBoxLayout(&Dialog);
+    QVBoxLayout* Layout = new QVBoxLayout(Dialog);
     Layout->addLayout(LocationLayout);
     Layout->addWidget(Table, 1);
     Layout->addLayout(AddLayout);
@@ -4179,7 +4506,7 @@ void MainWindow::OnBibliography()
     Layout->addWidget(StatusLabel);
     Layout->addLayout(ButtonLayout);
 
-    auto SelectedUrls = [&]() {
+    auto SelectedUrls = [Table]() {
         QStringList Urls;
         for (QTableWidgetItem* Item : Table->selectedItems()) {
             if (Item->column() != 0) {
@@ -4192,7 +4519,7 @@ void MainWindow::OnBibliography()
 
     // The selected cached entry, or an entry with no address when
     // nothing is selected.
-    auto SelectedEntry = [&]() {
+    auto SelectedEntry = [this, Table]() {
         BibCacheEntry Found;
         for (QTableWidgetItem* Item : Table->selectedItems()) {
             if (Item->column() != 0) {
@@ -4211,7 +4538,7 @@ void MainWindow::OnBibliography()
 
     // Picking a row prefills the target name with the entry's
     // anchor and enables Insert.
-    connect(Table, &QTableWidget::itemSelectionChanged, &Dialog, [&]() {
+    connect(Table, &QTableWidget::itemSelectionChanged, Dialog, [SelectedEntry, InsertButton, TargetEdit]() {
         BibCacheEntry Entry = SelectedEntry();
         InsertButton->setEnabled(!Entry.Url.isEmpty());
         if (!Entry.Url.isEmpty()) {
@@ -4219,7 +4546,7 @@ void MainWindow::OnBibliography()
         }
     });
 
-    connect(InsertButton, &QPushButton::clicked, &Dialog, [&]() {
+    connect(InsertButton, &QPushButton::clicked, Dialog, [this, Dialog, SelectedEntry, TargetEdit, NormativeButton, StatusLabel, FillTable]() {
         BibCacheEntry Entry = SelectedEntry();
         if (Entry.Url.isEmpty()) {
             return;
@@ -4248,7 +4575,7 @@ void MainWindow::OnBibliography()
             }
             bool Ok = false;
             QString Picked = QInputDialog::getItem(
-                &Dialog, tr("Insert Reference"), tr("Target name:"),
+                Dialog, tr("Insert Reference"), tr("Target name:"),
                 Provided, 0, false, &Ok);
             if (!Ok) {
                 return;
@@ -4295,7 +4622,7 @@ void MainWindow::OnBibliography()
         TextEditor::XrefForm Form = TextEditor::XrefForm::LinkText;
         QString Section;
         if (Editor != nullptr) {
-            if (!TextEditor::PickXrefForm(&Dialog, Target,
+            if (!TextEditor::PickXrefForm(Dialog, Target,
                                           Editor->SelectedText(), Form,
                                           Section)) {
                 return;
@@ -4374,6 +4701,20 @@ void MainWindow::OnBibliography()
                     .arg(Provider, Clash));
             return;
         }
+        if (BibCache::IsLocalUrl(Entry.Url)) {
+            // A local (imported) entry has no web address to
+            // include: its reference lives in the document, so
+            // when the document no longer provides the anchor
+            // there is nothing to cite. Adding an xi:include to a
+            // local: address would be bogus — xml2rfc cannot
+            // resolve it (Bug 588). Reaching here means the clash
+            // check above found nothing, so the direct reference
+            // the entry was imported from is gone.
+            StatusLabel->setText(
+                tr("This reference is no longer in the document, so "
+                   "there is nothing to cite."));
+            return;
+        }
         xmlNodePtr Group = EnsureReferenceList(ListName);
         if (Group == nullptr) {
             StatusLabel->setText(
@@ -4414,7 +4755,7 @@ void MainWindow::OnBibliography()
 
     connect(AddEdit, &QLineEdit::returnPressed,
             AddButton, &QPushButton::click);
-    connect(AddButton, &QPushButton::clicked, &Dialog, [&]() {
+    connect(AddButton, &QPushButton::clicked, Dialog, [this, AddEdit, StatusLabel]() {
         QString Address = BibliographyAddressForAdd(AddEdit->text());
         if (Address.isEmpty()) {
             StatusLabel->setText(
@@ -4432,15 +4773,108 @@ void MainWindow::OnBibliography()
         AddEdit->clear();
     });
 
-    connect(BrowseButton, &QPushButton::clicked, &Dialog, [&]() {
+    // Import from document (Bug 588): a reference written out in
+    // this document itself, with no web address to fetch, can be
+    // put in the cache so it shows in this window like a fetched
+    // entry. Only a direct <reference> child of a <references>
+    // list can be imported: an included reference is already
+    // fetched into the cache, and a reference group entry lives
+    // inside its group. An anchor the cache already provides —
+    // its own anchor, or one a cached group provides — is not
+    // offered, so the same reference cannot be imported twice.
+    connect(ImportButton, &QPushButton::clicked, Dialog, [this, Dialog, StatusLabel, FillTable]() {
+        struct DirectReference
+        {
+            QString Anchor;
+            QString Title;
+            xmlNodePtr Node;
+        };
+        QVector<DirectReference> Candidates;
+        for (const QString& Path : _Document.ReferenceGroupPaths()) {
+            xmlNodePtr Group = _Document.ReferenceGroupAtPath(Path);
+            if (Group == nullptr) {
+                continue;
+            }
+            for (xmlNodePtr Entry :
+                 DocDocument::ReferenceEntries(Group)) {
+                QString Anchor =
+                    DocDocument::NodeAttribute(Entry, "anchor").trimmed();
+                if (Anchor.isEmpty()) {
+                    continue;
+                }
+                bool Cached = false;
+                for (const BibCacheEntry& CachedEntry :
+                     _BibCache.Entries()) {
+                    if (CachedEntry.Anchor == Anchor ||
+                        CachedEntry.Anchors.contains(Anchor)) {
+                        Cached = true;
+                        break;
+                    }
+                }
+                if (Cached) {
+                    continue;
+                }
+                QString Title;
+                xmlNodePtr Front =
+                    DocDocument::ChildElement(Entry, "front");
+                if (Front != nullptr) {
+                    xmlNodePtr TitleNode =
+                        DocDocument::ChildElement(Front, "title");
+                    if (TitleNode != nullptr) {
+                        Title = DocDocument::NodeText(TitleNode).trimmed();
+                    }
+                }
+                Candidates.append(DirectReference{Anchor, Title, Entry});
+            }
+        }
+        if (Candidates.isEmpty()) {
+            StatusLabel->setText(
+                tr("There are no direct references in this document "
+                   "to import."));
+            return;
+        }
+        QStringList Items;
+        for (const DirectReference& Candidate : Candidates) {
+            Items.append(Candidate.Title.isEmpty()
+                ? Candidate.Anchor
+                : Candidate.Anchor + QStringLiteral(" - ") +
+                    Candidate.Title);
+        }
+        bool Ok = false;
+        QString Picked = QInputDialog::getItem(
+            Dialog, tr("Import from document"),
+            tr("Import a reference:"), Items, 0, false, &Ok);
+        if (!Ok) {
+            return;
+        }
+        int Index = Items.indexOf(Picked);
+        if (Index < 0 || Index >= Candidates.size()) {
+            return;
+        }
+        const DirectReference& Chosen = Candidates[Index];
+        QString XmlText = DocDocument::SerializeNode(Chosen.Node);
+        if (!_BibCache.ImportReference(Chosen.Anchor, Chosen.Title,
+                                       XmlText)) {
+            StatusLabel->setText(
+                tr("Could not import %1: %2")
+                    .arg(Chosen.Anchor, _BibCache.LastError()));
+            return;
+        }
+        FillTable();
+        StatusLabel->setText(
+            tr("Imported %1 into the bibliography cache.")
+                .arg(Chosen.Anchor));
+    });
+
+    connect(BrowseButton, &QPushButton::clicked, Dialog, [this, Dialog, LocationEdit, FillTable, StatusLabel]() {
         QString Current = _BibCache.Location();
         QString NewPath = QFileDialog::getExistingDirectory(
-            &Dialog, tr("Bibliography cache"), Current);
+            Dialog, tr("Bibliography cache"), Current);
         if (NewPath.isEmpty() ||
             QDir::cleanPath(NewPath) == QDir::cleanPath(Current)) {
             return;
         }
-        QMessageBox Box(&Dialog);
+        QMessageBox Box(Dialog);
         Box.setWindowTitle(tr("Move bibliography cache"));
         Box.setText(tr("Move the cached entries to %1, or delete them?")
             .arg(NewPath));
@@ -4458,7 +4892,7 @@ void MainWindow::OnBibliography()
         bool CopyOld = (Box.clickedButton() == CopyButton);
         if (!_BibCache.MoveLocation(NewPath, CopyOld)) {
             QMessageBox::warning(
-                &Dialog, tr("Bibliography"),
+                Dialog, tr("Bibliography"),
                 tr("Could not move the cache: %1").arg(_BibCache.LastError()));
             return;
         }
@@ -4469,7 +4903,7 @@ void MainWindow::OnBibliography()
             : tr("The cached entries were deleted."));
     });
 
-    connect(RefreshButton, &QPushButton::clicked, &Dialog, [&]() {
+    connect(RefreshButton, &QPushButton::clicked, Dialog, [this, SelectedUrls, StatusLabel]() {
         QStringList Urls = SelectedUrls();
         if (Urls.isEmpty()) {
             return;
@@ -4479,15 +4913,15 @@ void MainWindow::OnBibliography()
             _BibCache.RefreshEntry(Url);
         }
     });
-    connect(DeleteButton, &QPushButton::clicked, &Dialog, [&]() {
+    connect(DeleteButton, &QPushButton::clicked, Dialog, [this, SelectedUrls, FillTable]() {
         for (const QString& Url : SelectedUrls()) {
             _BibCache.DeleteEntry(Url);
         }
         FillTable();
     });
-    connect(ClearButton, &QPushButton::clicked, &Dialog, [&]() {
+    connect(ClearButton, &QPushButton::clicked, Dialog, [this, Dialog, FillTable]() {
         QMessageBox::StandardButton Answer = QMessageBox::question(
-            &Dialog, tr("Bibliography"),
+            Dialog, tr("Bibliography"),
             tr("Delete every cached entry? "
                "They can be fetched again later."),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
@@ -4497,10 +4931,15 @@ void MainWindow::OnBibliography()
         _BibCache.ClearAll();
         FillTable();
     });
-    connect(CloseButton, &QPushButton::clicked, &Dialog, &QDialog::accept);
+    // Close closes the dialog, which deletes it
+    // (WA_DeleteOnClose, Bug 585). Accept would only hide it:
+    // QDialog::accept hides without a close event, so the
+    // dialog would stay alive, hidden, and the QPointer
+    // would never go null.
+    connect(CloseButton, &QPushButton::clicked, Dialog, &QDialog::close);
 
     // A finished download refreshes the list; a failed one is named.
-    connect(&_BibCache, &BibCache::FetchFinished, &Dialog, [&]() {
+    connect(&_BibCache, &BibCache::FetchFinished, Dialog, [this, FillTable, StatusLabel]() {
         FillTable();
         QMap<QString, QString> Failed = _BibCache.FailedFetches();
         if (Failed.isEmpty()) {
@@ -4515,11 +4954,11 @@ void MainWindow::OnBibliography()
             StatusLabel->setText(Notes.join(QStringLiteral("\n")));
         }
     });
-    connect(&_BibCache, &BibCache::EntriesChanged, &Dialog, [&]() {
+    connect(&_BibCache, &BibCache::EntriesChanged, Dialog, [FillTable]() {
         FillTable();
     });
 
-    Dialog.exec();
+    Dialog->show();
 }
 
 // View Published (Bug 493): fetching a published RFC or
@@ -6537,6 +6976,72 @@ void MainWindow::OnDocumentSeriesChanged()
     SetModified(true);
 }
 
+void MainWindow::OnAddDocumentLink()
+{
+    _Document.AddLinkNode();
+    SetModified(true);
+    FillDocumentSettingsForm();
+    int Row = _SettingsLinksTable->rowCount() - 1;
+    if (Row >= 0) {
+        _SettingsLinksTable->setCurrentCell(Row, 0);
+        QTableWidgetItem* Cell = _SettingsLinksTable->item(Row, 0);
+        if (Cell != nullptr) {
+            _SettingsLinksTable->editItem(Cell);
+        }
+    }
+}
+
+void MainWindow::OnRemoveDocumentLink()
+{
+    int Row = _SettingsLinksTable->currentRow();
+    if (Row < 0 || Row >= _Document.LinkNodes().size()) {
+        return;
+    }
+    _Document.RemoveLinkNode(Row);
+    SetModified(true);
+    FillDocumentSettingsForm();
+}
+
+void MainWindow::OnDocumentLinksChanged()
+{
+    // Rows map one-to-one onto the links. Href is required:
+    // a row with no href is not written yet, so adding a row
+    // and filling the other cells first leaves the new link
+    // untouched until its href is typed. The xml: attributes
+    // go through the namespace-aware helpers: the plain
+    // SetNodeAttribute cannot remove them.
+    QVector<xmlNodePtr> Links = _Document.LinkNodes();
+    if (_SettingsLinksTable->rowCount() != Links.size()) {
+        return;
+    }
+    bool Wrote = false;
+    for (int i = 0; i < Links.size(); ++i) {
+        QTableWidgetItem* HrefItem = _SettingsLinksTable->item(i, 0);
+        QString Href =
+            (HrefItem == nullptr) ? QString() : HrefItem->text().trimmed();
+        if (Href.isEmpty()) {
+            continue;
+        }
+        QTableWidgetItem* RelItem = _SettingsLinksTable->item(i, 1);
+        QTableWidgetItem* BaseItem = _SettingsLinksTable->item(i, 2);
+        QTableWidgetItem* LangItem = _SettingsLinksTable->item(i, 3);
+        DocDocument::SetNodeAttribute(Links[i], "href", Href);
+        DocDocument::SetNodeAttribute(
+            Links[i], "rel",
+            (RelItem == nullptr) ? QString() : RelItem->text());
+        SetXmlAttribute(
+            Links[i], "xml:base",
+            (BaseItem == nullptr) ? QString() : BaseItem->text());
+        SetXmlAttribute(
+            Links[i], "xml:lang",
+            (LangItem == nullptr) ? QString() : LangItem->text());
+        Wrote = true;
+    }
+    if (Wrote) {
+        SetModified(true);
+    }
+}
+
 void MainWindow::OnEditSettingsNoteName()
 {
     QVector<xmlNodePtr> Notes = _Document.NoteNodes();
@@ -6913,6 +7418,32 @@ void MainWindow::OnSectionRemoveInRFCChanged()
     DocDocument::SetNodeAttribute(Section, "removeInRFC",
         _SectionRemoveInRFC->isChecked() ? QStringLiteral("true")
         : QString());
+    SetModified(true);
+}
+
+void MainWindow::OnSectionXmlBaseEdited()
+{
+    xmlNodePtr Section = FindSection(_SectionPath);
+    if (Section == nullptr) {
+        return;
+    }
+    // Bug 363: an empty field removes the attribute
+    // (SetNodeAttribute is namespace-aware for xml: names).
+    DocDocument::SetNodeAttribute(Section, "xml:base",
+        _SectionXmlBaseEdit->text().trimmed());
+    SetModified(true);
+}
+
+void MainWindow::OnSectionXmlLangEdited()
+{
+    xmlNodePtr Section = FindSection(_SectionPath);
+    if (Section == nullptr) {
+        return;
+    }
+    // Bug 363: an empty field removes the attribute
+    // (SetNodeAttribute is namespace-aware for xml: names).
+    DocDocument::SetNodeAttribute(Section, "xml:lang",
+        _SectionXmlLangEdit->text().trimmed());
     SetModified(true);
 }
 
@@ -7680,6 +8211,7 @@ void MainWindow::FillDocumentSettingsForm()
     QSignalBlocker BlockAbbrev(_SettingsTitleAbbrevEdit);
     QSignalBlocker BlockAscii(_SettingsTitleAsciiEdit);
     QSignalBlocker BlockSeries(_SettingsSeriesTable);
+    QSignalBlocker BlockLinks(_SettingsLinksTable);
     QSignalBlocker BlockAreas(_SettingsAreasEdit);
     QSignalBlocker BlockWorkgroups(_SettingsWorkgroupsEdit);
     QSignalBlocker BlockKeywords(_SettingsKeywordsEdit);
@@ -7759,6 +8291,26 @@ void MainWindow::FillDocumentSettingsForm()
             ValueItem->setFlags(ValueItem->flags() & ~Qt::ItemIsEditable);
         }
         _SettingsSeriesTable->setItem(i, 1, ValueItem);
+    }
+    // Link rows map one-to-one onto the table. The xml:
+    // attributes read through the namespace-aware helper:
+    // the plain NodeAttribute cannot see them by their
+    // prefixed names.
+    QVector<xmlNodePtr> Links = _Document.LinkNodes();
+    _SettingsLinksTable->setRowCount(Links.size());
+    for (int i = 0; i < Links.size(); ++i) {
+        QTableWidgetItem* HrefItem = new QTableWidgetItem(
+            DocDocument::NodeAttribute(Links[i], "href"));
+        _SettingsLinksTable->setItem(i, 0, HrefItem);
+        QTableWidgetItem* RelItem = new QTableWidgetItem(
+            DocDocument::NodeAttribute(Links[i], "rel"));
+        _SettingsLinksTable->setItem(i, 1, RelItem);
+        QTableWidgetItem* BaseItem = new QTableWidgetItem(
+            XmlAttribute(Links[i], "xml:base"));
+        _SettingsLinksTable->setItem(i, 2, BaseItem);
+        QTableWidgetItem* LangItem = new QTableWidgetItem(
+            XmlAttribute(Links[i], "xml:lang"));
+        _SettingsLinksTable->setItem(i, 3, LangItem);
     }
     _SettingsAreasEdit->setPlainText(_Document.Areas().join(QStringLiteral("\n")));
     _SettingsWorkgroupsEdit->setPlainText(
@@ -8960,6 +9512,115 @@ xmlNodePtr MainWindow::EnsureReferenceList(const QString& ListName)
     return Wanted;
 }
 
+QString MainWindow::EnsureTargetAnchor(xmlNodePtr Target)
+{
+    QString TargetAnchor =
+        DocDocument::NodeAttribute(Target, "anchor").trimmed();
+    if (!TargetAnchor.isEmpty()) {
+        return TargetAnchor;
+    }
+    // Sections carry no anchor until one is picked: derive one
+    // from the title, unique in the document.
+    QString Title = DocDocument::SectionTitle(Target);
+    if (Title.trimmed().isEmpty()) {
+        Title = DocDocument::ChildText(Target, "name");
+    }
+    TargetAnchor = SlugAnchor(Title);
+    QString Base = TargetAnchor;
+    int Suffix = 2;
+    while (DocDocument::DocumentHasAnchor(_Document.RfcNode(),
+                                          TargetAnchor)) {
+        TargetAnchor = Base + QStringLiteral("-") +
+            QString::number(Suffix++);
+    }
+    DocDocument::SetNodeAttribute(Target, "anchor", TargetAnchor);
+    SetModified(true);
+    return TargetAnchor;
+}
+
+QString MainWindow::AddReferenceEntryToGroup(xmlNodePtr Group,
+                                             const QString& GroupPath)
+{
+    if (Group == nullptr) {
+        return QString();
+    }
+    // A list with nested lists takes no entries: the schema lets
+    // a list hold nested lists or entries, never both.
+    if (DocDocument::ReferenceGroupHasNestedLists(Group)) {
+        return QString();
+    }
+    // Ask for the anchor first: an entry with no anchor cannot save.
+    bool Ok = false;
+    QString Anchor = QInputDialog::getText(this, tr("Add Entry"),
+        tr("Anchor - the name you will use to cite this reference "
+           "(for example, RFC793):"),
+        QLineEdit::Normal, QString(), &Ok);
+    while (Ok && Anchor.trimmed().isEmpty()) {
+        Anchor = QInputDialog::getText(this, tr("Add Entry"),
+            tr("Anchor - the name you will use to cite this reference "
+               "(for example, RFC793):"),
+            QLineEdit::Normal, QString(), &Ok);
+    }
+    if (!Ok) {
+        return QString();
+    }
+    Anchor = Anchor.trimmed();
+    // The anchor must not already be provided: a second entry
+    // with the same anchor would define it twice. The check is
+    // the one the other add flows use, so a manual entry and an
+    // included reference both count.
+    QString Clash;
+    QString Provider;
+    if (FindProvidedAnchorClash(QStringList(Anchor), Clash, Provider)) {
+        QMessageBox::warning(this, tr("Add Entry"),
+            tr("Cannot add this entry: %1 already provides %2.")
+                .arg(Provider, Clash));
+        return QString();
+    }
+    xmlNodePtr Entry = xmlNewNode(nullptr, XmlChars("reference"));
+    DocDocument::SetNodeAttribute(Entry, "anchor", Anchor);
+    AppendReferenceEntry(Group, Entry);
+    _SelectedKey = QStringLiteral("refentry:") + GroupPath +
+        QStringLiteral(".") +
+        QString::number(DocDocument::ReferenceEntries(Group).size() - 1);
+    SetModified(true);
+    RebuildOutline();
+    return Anchor;
+}
+
+void MainWindow::HandleAddReferenceRequested(QString* AnchorOut)
+{
+    if (AnchorOut == nullptr) {
+        return;
+    }
+    *AnchorOut = QString();
+    // Which list the entry goes in: the same two the References
+    // menu's New submenu offers. EnsureReferenceList creates
+    // the list when the document has none yet.
+    QStringList Lists;
+    Lists.append(QStringLiteral("Normative"));
+    Lists.append(QStringLiteral("Informative"));
+    bool Ok = false;
+    QString Picked = QInputDialog::getItem(
+        this, tr("Add Reference"), tr("Add to list:"), Lists, 0, false,
+        &Ok);
+    if (!Ok) {
+        return;
+    }
+    xmlNodePtr Group = EnsureReferenceList(Picked);
+    if (Group == nullptr) {
+        return;
+    }
+    QString GroupPath;
+    for (const QString& Path : _Document.ReferenceGroupPaths()) {
+        if (_Document.ReferenceGroupAtPath(Path) == Group) {
+            GroupPath = Path;
+            break;
+        }
+    }
+    *AnchorOut = AddReferenceEntryToGroup(Group, GroupPath);
+}
+
 void MainWindow::HandleMakeReference(TextEditor* Editor, int Action,
                                      xmlNodePtr Target,
                                      const QString& Anchor,
@@ -8980,27 +9641,28 @@ void MainWindow::HandleMakeReference(TextEditor* Editor, int Action,
         if (Target == nullptr) {
             return;
         }
-        QString TargetAnchor =
-            DocDocument::NodeAttribute(Target, "anchor").trimmed();
-        if (TargetAnchor.isEmpty()) {
-            // Sections carry no anchor until one is picked:
-            // derive one from the title, unique in the document.
-            QString Title = DocDocument::SectionTitle(Target);
-            if (Title.trimmed().isEmpty()) {
-                Title = DocDocument::ChildText(Target, "name");
-            }
-            TargetAnchor = SlugAnchor(Title);
-            QString Base = TargetAnchor;
-            int Suffix = 2;
-            while (DocDocument::DocumentHasAnchor(_Document.RfcNode(),
-                                                  TargetAnchor)) {
-                TargetAnchor = Base + QStringLiteral("-") +
-                    QString::number(Suffix++);
-            }
-            DocDocument::SetNodeAttribute(Target, "anchor", TargetAnchor);
-            SetModified(true);
-        }
+        QString TargetAnchor = EnsureTargetAnchor(Target);
         Editor->InsertXrefMarker(TargetAnchor, SelectionStart, SelectionEnd);
+        return;
+    }
+    if (Action == TextEditor::InternalSectionXrefAction) {
+        if (Target == nullptr) {
+            return;
+        }
+        // The Reference menu's Internal section: the anchor is
+        // ensured first, so the cross-reference always resolves,
+        // then the author picks the form, as the Existing
+        // submenu does for a bibliography reference.
+        QString TargetAnchor = EnsureTargetAnchor(Target);
+        TextEditor::XrefForm Form = TextEditor::XrefForm::Bracket;
+        QString Section;
+        if (!TextEditor::PickXrefForm(this, TargetAnchor,
+                                      Editor->SelectedText(), Form,
+                                      Section)) {
+            return;
+        }
+        Editor->InsertXref(TargetAnchor, Section, Form, SelectionStart,
+                           SelectionEnd);
         return;
     }
     if (Action != TextEditor::NewReferenceAction ||
@@ -9276,47 +9938,7 @@ void MainWindow::OnAddReferenceEntry()
     if (Group == nullptr) {
         return;
     }
-    // A list with nested lists takes no entries: the schema lets
-    // a list hold nested lists or entries, never both. The
-    // button is disabled for such a list; this is the same rule
-    // enforced here.
-    if (DocDocument::ReferenceGroupHasNestedLists(Group)) {
-        return;
-    }
-    // Ask for the anchor first: an entry with no anchor cannot save.
-    bool Ok = false;
-    QString Anchor = QInputDialog::getText(this, tr("Add Entry"),
-                                           tr("Anchor:"), QLineEdit::Normal,
-                                           QString(), &Ok);
-    while (Ok && Anchor.trimmed().isEmpty()) {
-        Anchor = QInputDialog::getText(this, tr("Add Entry"),
-                                       tr("Anchor:"), QLineEdit::Normal,
-                                       QString(), &Ok);
-    }
-    if (!Ok) {
-        return;
-    }
-    Anchor = Anchor.trimmed();
-    // The anchor must not already be provided: a second entry
-    // with the same anchor would define it twice. The check is
-    // the one the other add flows use, so a manual entry and an
-    // included reference both count.
-    QString Clash;
-    QString Provider;
-    if (FindProvidedAnchorClash(QStringList(Anchor), Clash, Provider)) {
-        QMessageBox::warning(this, tr("Add Entry"),
-            tr("Cannot add this entry: %1 already provides %2.")
-                .arg(Provider, Clash));
-        return;
-    }
-    xmlNodePtr Entry = xmlNewNode(nullptr, XmlChars("reference"));
-    DocDocument::SetNodeAttribute(Entry, "anchor", Anchor);
-    AppendReferenceEntry(Group, Entry);
-    _SelectedKey = QStringLiteral("refentry:") + _ReferenceGroupPath +
-        QStringLiteral(".") +
-        QString::number(DocDocument::ReferenceEntries(Group).size() - 1);
-    SetModified(true);
-    RebuildOutline();
+    AddReferenceEntryToGroup(Group, _ReferenceGroupPath);
 }
 
 void MainWindow::FillReferenceGroupEntryForm()
@@ -10179,11 +10801,15 @@ void MainWindow::FillSectionForm()
     QSignalBlocker BlockNumbered(_SectionNumberedCheck);
     QSignalBlocker BlockToc(_SectionTocCombo);
     QSignalBlocker BlockRemove(_SectionRemoveInRFC);
+    QSignalBlocker BlockXmlBase(_SectionXmlBaseEdit);
+    QSignalBlocker BlockXmlLang(_SectionXmlLangEdit);
     QSignalBlocker BlockBody(_SectionBodyEdit);
     xmlNodePtr Section = FindSection(_SectionPath);
     if (Section == nullptr) {
         _SectionTitleEdit->clear();
         _SectionAnchorEdit->clear();
+        _SectionXmlBaseEdit->clear();
+        _SectionXmlLangEdit->clear();
         _SectionBodyEdit->Clear();
         _SectionPreservedLabel->hide();
         _SectionRequiredLabel->hide();
@@ -10212,6 +10838,12 @@ void MainWindow::FillSectionForm()
     _SectionRemoveInRFC->setChecked(
         DocDocument::NodeAttribute(Section, "removeInRFC") ==
         QLatin1String("true"));
+    // Bug 363: the xml: attributes show the stored value,
+    // or empty while none is stored.
+    _SectionXmlBaseEdit->setText(
+        DocDocument::NodeAttribute(Section, "xml:base"));
+    _SectionXmlLangEdit->setText(
+        DocDocument::NodeAttribute(Section, "xml:lang"));
     _SectionBodyEdit->SetBodyNodes(DocDocument::BodyNodes(Section));
     // Bug 528 fix: the body editor now holds this document's
     // section, so its syncs may write back.

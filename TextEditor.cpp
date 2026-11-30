@@ -70,6 +70,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 /**
  * @brief Character-format property holding the tag stack.
@@ -277,6 +278,40 @@ const int DocSrcPlaceholderProperty = QTextFormat::UserProperty + 19;
 const int DocListItemProperty = QTextFormat::UserProperty + 20;
 
 /**
+ * @brief Block-format property holding an aside or blockquote
+ *        region's kind (Bugs 360/361).
+ *
+ * The value is "aside" or "blockquote". A block carrying this
+ * property belongs to that element's region: consecutive blocks
+ * with the same kind and group are one element. The property is
+ * absent on plain paragraphs.
+ */
+const int DocContainerKindProperty = QTextFormat::UserProperty + 21;
+
+/**
+ * @brief Block-format property holding an aside or blockquote
+ *        region's attributes (Bugs 360/361).
+ *
+ * The value is the element's attributes in file order, as a
+ * variant list of name/value pairs (AttributesToVariant). Every
+ * block of the region carries the same attributes, so the
+ * read-back picks them up from the block it reads. The property
+ * is absent when the element carries no attributes.
+ */
+const int DocContainerProperty = QTextFormat::UserProperty + 22;
+
+/**
+ * @brief Block-format property holding an aside or blockquote
+ *        region's group number (Bugs 360/361).
+ *
+ * Two adjacent asides or blockquotes with the same attributes
+ * must not merge into one element on read-back, so each region
+ * carries a group number (NextContainerGroup). Consecutive
+ * blocks with the same kind and group are one element.
+ */
+const int DocContainerGroupProperty = QTextFormat::UserProperty + 23;
+
+/**
  * @brief True when a block is one line of a sourcecode element.
  * @param Block The block.
  * @return True when the block carries the source kind.
@@ -295,6 +330,45 @@ static bool IsSourceCodeBlock(const QTextBlock& Block)
 static bool IsFigureBlock(const QTextBlock& Block)
 {
     return !Block.blockFormat().property(DocFigureKindProperty).toString().isEmpty();
+}
+
+/**
+ * @brief True when a block belongs to an aside or blockquote region.
+ * @param Block The block.
+ * @return True when the block carries a container kind.
+ */
+static bool IsContainerBlock(const QTextBlock& Block)
+{
+    return !Block.blockFormat().property(DocContainerKindProperty).toString().isEmpty();
+}
+
+/**
+ * @brief The aside or blockquote kind of a container block.
+ * @param Block The block.
+ * @return "aside", "blockquote", or empty when the block is in
+ *         no container region.
+ */
+static QString ContainerKindOf(const QTextBlock& Block)
+{
+    return Block.blockFormat().property(DocContainerKindProperty).toString();
+}
+
+/**
+ * @brief Returns the next free container group number.
+ * @param Document The document.
+ * @return One above the highest container group number in use.
+ */
+static int NextContainerGroup(QTextDocument* Document)
+{
+    int Highest = 0;
+    for (QTextBlock Block = Document->begin(); Block.isValid();
+         Block = Block.next()) {
+        int Group = Block.blockFormat().property(DocContainerGroupProperty).toInt();
+        if (Group > Highest) {
+            Highest = Group;
+        }
+    }
+    return Highest + 1;
 }
 
 /**
@@ -632,7 +706,11 @@ struct DocTagInfo
 /**
  * @brief The 16 tags the menu offers, in menu order: alphabetical
  *        by label. spanx is not offered: the reader converts it
- *        to em, strong, or tt on import.
+ *        to em, strong, or tt on import. xref, eref, and relref
+ *        stay in the table so nesting, removal, and the edit
+ *        dialogs still know them, but the menu offers them only
+ *        through the single Reference entry, added at the
+ *        relref point in AddTagActions.
  */
 static const DocTagInfo TagInfos[] = {
     {"bcp14", "BCP 14", false, false},
@@ -832,6 +910,97 @@ static void RemoveAttribute(QVector<QPair<QString, QString>>& Attributes,
             return;
         }
     }
+}
+
+/**
+ * @brief Adds a free-text attribute action to an options menu.
+ *
+ * The action is labelled "<Label>..." and opens a text prompt
+ * prefilled with the attribute's current value; an empty value
+ * removes the attribute. The attributes are re-read when the
+ * action fires, so the prompt shows the value as it stands
+ * then. For an anchor, do not use this: an anchor goes through
+ * the owner (AnchorChangeRequested), so a duplicate is refused,
+ * a cited delete is refused, and the cross-references move.
+ * @param Editor The editor owning the menu, for the dialog
+ *        parent and the connection lifetime.
+ * @param Options The menu to add the action to.
+ * @param Label The action label without the ellipsis, e.g.
+ *        "Xml:base".
+ * @param DialogTitle The dialog title.
+ * @param Name The attribute name, e.g. "xml:base".
+ * @param Read Returns the element's current attributes.
+ * @param Apply Applies the changed attributes.
+ */
+static void AddTextAttributeAction(
+    TextEditor* Editor, QMenu* Options, const QString& Label,
+    const QString& DialogTitle, const QString& Name,
+    const std::function<QVector<QPair<QString, QString>>()> &Read,
+    const std::function<void(const QVector<QPair<QString, QString>>&)>& Apply)
+{
+    QAction* Action = Options->addAction(Label + QStringLiteral("..."));
+    QObject::connect(Action, &QAction::triggered, Editor,
+                     [Editor, Read, Apply, DialogTitle, Label, Name]() {
+                         QVector<QPair<QString, QString>> Current =
+                             Read();
+                         bool Ok = false;
+                         QString Value = QInputDialog::getText(
+                             Editor, DialogTitle,
+                             Label + QStringLiteral(":"), QLineEdit::Normal,
+                             AttributeOf(Current, Name), &Ok);
+                         if (!Ok) {
+                             return;
+                         }
+                         QString Trimmed = Value.trimmed();
+                         if (Trimmed.isEmpty()) {
+                             RemoveAttribute(Current, Name);
+                         } else {
+                             SetAttribute(Current, Name, Trimmed);
+                         }
+                         Apply(Current);
+                     });
+}
+
+/**
+ * @brief Adds a free-text attribute action for one attribute
+ *        held on a node (a figure, artset, or artwork).
+ *
+ * The action is labelled "<Label>..." and opens a text prompt
+ * prefilled with the attribute's current value; an empty value
+ * removes the attribute (the setter unsets it). The value is
+ * re-read when the action fires, so the prompt shows the value
+ * as it stands then. For an anchor, do not use this: an anchor
+ * goes through the owner, so a duplicate is refused, a cited
+ * delete is refused, and the cross-references move.
+ * @param Editor The editor owning the menu, for the dialog
+ *        parent and the connection lifetime.
+ * @param Options The menu to add the action to.
+ * @param Label The action label without the ellipsis, e.g.
+ *        "Artwork height".
+ * @param DialogTitle The dialog title.
+ * @param Read Returns the attribute's current value.
+ * @param Set Sets the attribute to the new value, empty to
+ *        clear it.
+ */
+static void AddNodeTextAttributeAction(
+    TextEditor* Editor, QMenu* Options, const QString& Label,
+    const QString& DialogTitle,
+    const std::function<QString()>& Read,
+    const std::function<void(const QString&)>& Set)
+{
+    QAction* Action = Options->addAction(Label + QStringLiteral("..."));
+    QObject::connect(Action, &QAction::triggered, Editor,
+                     [Editor, Read, Set, DialogTitle, Label]() {
+                         bool Ok = false;
+                         QString Value = QInputDialog::getText(
+                             Editor, DialogTitle,
+                             Label + QStringLiteral(":"), QLineEdit::Normal,
+                             Read(), &Ok);
+                         if (!Ok) {
+                             return;
+                         }
+                         Set(Value.trimmed());
+                     });
 }
 
 /**
@@ -3070,6 +3239,35 @@ static void SetSourceProperties(
 }
 
 /**
+ * @brief Marks the cursor's block as one paragraph of an aside
+ *        or blockquote element (Bugs 360/361).
+ *
+ * The block carries the region's kind, group, and attributes,
+ * and is indented like the rendered element: an aside shows
+ * indented, and a blockquote shows indented as a quoted block.
+ * @param Cursor The cursor in the block.
+ * @param Kind The region kind: "aside" or "blockquote".
+ * @param Group The region's group number.
+ * @param Attributes The element's attributes.
+ */
+static void SetContainerProperties(
+    QTextCursor& Cursor, const QString& Kind, int Group,
+    const QVector<QPair<QString, QString>>& Attributes)
+{
+    QTextBlockFormat Format = Cursor.blockFormat();
+    Format.setProperty(DocContainerKindProperty, Kind);
+    Format.setProperty(DocContainerGroupProperty, Group);
+    if (Attributes.isEmpty()) {
+        Format.clearProperty(DocContainerProperty);
+    } else {
+        Format.setProperty(DocContainerProperty,
+                           AttributesToVariant(Attributes));
+    }
+    Format.setIndent(1);
+    Cursor.setBlockFormat(Format);
+}
+
+/**
  * @brief Marks the cursor's block as part of a figure region.
  * @param Cursor The cursor in the block.
  * @param Kind The wrapper kind: figure, artset, or artwork.
@@ -4136,6 +4334,51 @@ static void InsertSourceNode(QTextCursor& Cursor, xmlNodePtr SourceNode)
         SetSourceProperties(Cursor, NodeAttributes(SourceNode));
         Cursor.setCharFormat(CodeCharFormat());
         Cursor.insertText(Line);
+    }
+}
+
+/**
+ * @brief Shows one aside or blockquote node as its paragraphs,
+ *        each a block (Bugs 360/361).
+ *
+ * The cursor sits in the block the region starts in. Every <t>
+ * child becomes one block, carrying the element's kind, group,
+ * and attributes, so the blocks read back as one element. An
+ * empty element shows as one empty block, so the region is
+ * visible and the content can be typed.
+ * @param Cursor The cursor, in the first paragraph's block.
+ * @param ContainerNode The <aside> or <blockquote> node; borrowed.
+ */
+static void InsertContainerNode(QTextCursor& Cursor, xmlNodePtr ContainerNode)
+{
+    // TextFromXmlChars / IsElementKind live in DocModel.cpp as
+    // file-static helpers, so they are not visible here. The
+    // element name is never null for an element node.
+    QString Kind = QString::fromUtf8(
+        reinterpret_cast<const char*>(ContainerNode->name));
+    int Group = NextContainerGroup(Cursor.document());
+    QVector<QPair<QString, QString>> Attributes =
+        NodeAttributes(ContainerNode);
+    bool First = true;
+    for (xmlNodePtr Child = ContainerNode->children; Child != nullptr;
+         Child = Child->next) {
+        // IsElementKind is a file-static DocModel helper, not
+        // visible here; the loop already guarantees Child != null.
+        if (Child->type != XML_ELEMENT_NODE ||
+            !DocDocument::NodeNameEquals(Child, "t")) {
+            continue;
+        }
+        if (!First) {
+            Cursor.insertBlock();
+        }
+        First = false;
+        SetContainerProperties(Cursor, Kind, Group, Attributes);
+        InsertNodeRuns(Cursor, Child);
+    }
+    if (First) {
+        // No <t> child: one empty block, so the region shows
+        // and the content can be typed.
+        SetContainerProperties(Cursor, Kind, Group, Attributes);
     }
 }
 
@@ -5701,6 +5944,47 @@ static QString ListOptionTooltip(
 }
 
 /**
+ * @brief The hover text of an aside or blockquote option marker
+ *        (Bugs 360/361).
+ *
+ * The text names the kind, then the set options: the anchor
+ * always shows read-only (its value, or "(none)"), and a
+ * blockquote adds its cite and quotedFrom when set.
+ * @param Kind The element name: "aside" or "blockquote".
+ * @param Attributes The element's attributes.
+ * @return The tooltip text.
+ */
+static QString ContainerOptionTooltip(
+    const QString& Kind,
+    const QVector<QPair<QString, QString>>& Attributes)
+{
+    QStringList Options;
+    if (Kind == QLatin1String("blockquote")) {
+        QString Cite = AttributeOf(Attributes, QStringLiteral("cite"));
+        if (!Cite.isEmpty()) {
+            Options.append(QStringLiteral("cite \"%1\"").arg(Cite));
+        }
+        QString QuotedFrom =
+            AttributeOf(Attributes, QStringLiteral("quotedFrom"));
+        if (!QuotedFrom.isEmpty()) {
+            Options.append(
+                QStringLiteral("quotedFrom \"%1\"").arg(QuotedFrom));
+        }
+    }
+    QString Text = Kind == QLatin1String("aside")
+                       ? QStringLiteral("Aside")
+                       : QStringLiteral("Blockquote");
+    if (!Options.isEmpty()) {
+        Text += QStringLiteral(": ") + Options.join(QStringLiteral(", "));
+    }
+    QString Anchor = AttributeOf(Attributes, QStringLiteral("anchor"));
+    Text += QStringLiteral("\nAnchor: ") +
+            (Anchor.isEmpty() ? QStringLiteral("(none)") : Anchor);
+    Text += QStringLiteral("\nRight-click to change options.");
+    return Text;
+}
+
+/**
  * @brief The placeholder line a src sourcecode block shows.
  *
  * The block holds no text of its own, so the placeholder
@@ -5788,6 +6072,29 @@ static QTextCharFormat FormatForListOptionMarker(
     QTextCharFormat Format;
     Format.setProperty(DocOptionMarkerProperty, Kind);
     Format.setToolTip(ListOptionTooltip(Kind, Attributes));
+    return Format;
+}
+
+/**
+ * @brief Builds a fresh character format for an aside or
+ *        blockquote option marker (Bugs 360/361).
+ *
+ * The gear shows plain: no underline, no special color, the
+ * document's own font. Only the marker property and the hover
+ * text are set. The property carries the element name,
+ * "aside" or "blockquote", the way the sourcecode marker
+ * carries "sourcecode".
+ * @param Kind The element name: "aside" or "blockquote".
+ * @param Attributes The element's attributes, for the hover text.
+ * @return The format.
+ */
+static QTextCharFormat FormatForContainerOptionMarker(
+    const QString& Kind,
+    const QVector<QPair<QString, QString>>& Attributes)
+{
+    QTextCharFormat Format;
+    Format.setProperty(DocOptionMarkerProperty, Kind);
+    Format.setToolTip(ContainerOptionTooltip(Kind, Attributes));
     return Format;
 }
 
@@ -6016,6 +6323,9 @@ static QTextCharFormat FormatForGear(const DocWantedGear& Gear)
                Gear.Kind == QLatin1String("ol") ||
                Gear.Kind == QLatin1String("dl")) {
         Format = FormatForListOptionMarker(Gear.Kind, Gear.Attributes);
+    } else if (Gear.Kind == QLatin1String("aside") ||
+               Gear.Kind == QLatin1String("blockquote")) {
+        Format = FormatForContainerOptionMarker(Gear.Kind, Gear.Attributes);
     } else {
         Format = FormatForTableOptionMarker(Gear.Kind, Gear.Attributes);
     }
@@ -6419,6 +6729,29 @@ static bool IsFirstSourceBlock(const QTextBlock& Block)
 }
 
 /**
+ * @brief True when a block is the first block of its aside or
+ *        blockquote element (Bugs 360/361).
+ *
+ * A block is first when it carries a container kind and the
+ * block above it is no container block with the same kind and
+ * group: consecutive blocks with the same kind and group are
+ * one element, and only the first carries the marker.
+ * @param Block The block.
+ * @return True when the block starts its element.
+ */
+static bool IsFirstContainerBlock(const QTextBlock& Block)
+{
+    if (!IsContainerBlock(Block)) {
+        return false;
+    }
+    QTextBlock Previous = Block.previous();
+    return !Previous.isValid() || !IsContainerBlock(Previous) ||
+           ContainerKindOf(Previous) != ContainerKindOf(Block) ||
+           Previous.blockFormat().property(DocContainerGroupProperty).toInt() !=
+               Block.blockFormat().property(DocContainerGroupProperty).toInt();
+}
+
+/**
  * @brief The first block of the sourcecode element a block belongs to.
  *
  * Walks up while the block above is a sourcecode block with the
@@ -6562,6 +6895,104 @@ static QTextBlock FirstListBlock(const QTextBlock& Block)
         First = Previous;
     }
     return First;
+}
+
+/**
+ * @brief The blocks of the list item a block belongs to (Bug 580).
+ *
+ * A <dt> is one block (role "term"). A <dd> is a run of
+ * "definition" blocks, walked up to its first one: a "term"
+ * block above is the <dt>, not part of this item. An <li> is a
+ * head block (role "item", or no role for an inline <list>)
+ * plus its following "continuation" blocks, walked up to the
+ * head. Blank lines between paragraphs of the item are stepped
+ * over, like the read-back walk: a blank line joins the item
+ * when the blocks around it belong to it, and a head block on
+ * the other side of one ends the run, so the walk never crosses
+ * into a neighbouring item. The walk also stays in the same
+ * list, so it never crosses into a neighbouring list.
+ * @param Clicked A block of the item.
+ * @return The item's blocks, in order; empty when not a list block.
+ */
+static QVector<QTextBlock> ListItemBlocks(const QTextBlock& Clicked)
+{
+    QVector<QTextBlock> Blocks;
+    if (!IsListBlock(Clicked)) {
+        return Blocks;
+    }
+    // The next non-blank block, stepping over blank lines
+    // between paragraphs of the item.
+    auto NextNonBlank = [](const QTextBlock& Block) {
+        QTextBlock Next = Block.next();
+        while (Next.isValid() && IsBlankPlainBlock(Next)) {
+            Next = Next.next();
+        }
+        return Next;
+    };
+    auto PreviousNonBlank = [](const QTextBlock& Block) {
+        QTextBlock Previous = Block.previous();
+        while (Previous.isValid() && IsBlankPlainBlock(Previous)) {
+            Previous = Previous.previous();
+        }
+        return Previous;
+    };
+    QString Role = ListRoleOf(Clicked);
+    QTextBlock Head = Clicked;
+    if (Role == QLatin1String("definition")) {
+        // A <dd>: walk up to its first definition block.
+        while (true) {
+            QTextBlock Previous = PreviousNonBlank(Head);
+            if (!Previous.isValid() || !IsListBlock(Previous) ||
+                !SameListAs(Previous, Head) ||
+                ListRoleOf(Previous) != QLatin1String("definition")) {
+                break;
+            }
+            Head = Previous;
+        }
+        QTextBlock Block = Head;
+        while (Block.isValid() && IsListBlock(Block) &&
+               SameListAs(Block, Head) &&
+               ListRoleOf(Block) == QLatin1String("definition")) {
+            Blocks.append(Block);
+            Block = NextNonBlank(Block);
+        }
+        return Blocks;
+    }
+    if (Role == QLatin1String("continuation")) {
+        // An <li> continuation: walk up to the head block. The
+        // loop below stops at the first block that is not a
+        // continuation, so the head itself is taken here: without
+        // it the anchor would miss the head block, which is the
+        // one the read-back takes the <li> anchor from.
+        while (true) {
+            QTextBlock Previous = PreviousNonBlank(Head);
+            if (!Previous.isValid() || !IsListBlock(Previous) ||
+                !SameListAs(Previous, Head)) {
+                break;
+            }
+            if (ListRoleOf(Previous) == QLatin1String("continuation")) {
+                Head = Previous;
+                continue;
+            }
+            if (ListRoleOf(Previous) == QLatin1String("item")) {
+                Head = Previous;
+            }
+            break;
+        }
+    }
+    // A head block (role "term", "item", or empty for an inline
+    // <list>) plus its following continuation blocks. A <dt> has
+    // none after it: the block below is the <dd>, whose role is
+    // "definition", not "continuation".
+    Blocks.append(Head);
+    QTextBlock Block = NextNonBlank(Head);
+    while (Block.isValid() && IsListBlock(Block) &&
+           SameListAs(Block, Head) &&
+           ListRoleOf(Block) == QLatin1String("continuation")) {
+        Blocks.append(Block);
+        Block = NextNonBlank(Block);
+    }
+    return Blocks;
 }
 
 /**
@@ -7948,6 +8379,838 @@ static bool IrefRangeAt(QTextDocument* Document, int Pos, int& Start,
         ++It;
     }
     return true;
+}
+
+/**
+ * @brief Finds the range of one stack entry at a position.
+ *
+ * The entry is a stack entry (it wraps text), not a bare
+ * marker: a contact, which has no link to follow and so is
+ * not found by LinkRangeAt. The range is the contiguous
+ * fragments in the same block whose stack holds the same
+ * entry, so an edit of its attributes reaches every
+ * fragment it covers.
+ * @param Document The document.
+ * @param Pos The position, in the document.
+ * @param Name The entry name (for example "contact").
+ * @param Start Receives the range start.
+ * @param End Receives the range end.
+ * @param Entry Receives the entry found.
+ * @return True when a stack entry of that name is at the position.
+ */
+static bool StackEntryRangeAt(QTextDocument* Document, int Pos,
+                              const QString& Name, int& Start, int& End,
+                              DocTagEntry& Entry)
+{
+    if (Document == nullptr || Pos < 0) {
+        return false;
+    }
+    QTextBlock Block = Document->findBlock(Pos);
+    if (!Block.isValid()) {
+        return false;
+    }
+    QTextBlock::iterator At = Block.end();
+    DocTagEntry FoundEntry;
+    bool FoundIt = false;
+    for (QTextBlock::iterator It = Block.begin(); !It.atEnd(); ++It) {
+        QTextFragment Fragment = It.fragment();
+        if (Pos >= Fragment.position() &&
+            Pos < Fragment.position() + Fragment.length()) {
+            At = It;
+            for (const DocTagEntry& Each :
+                 StackOf(Fragment.charFormat())) {
+                if (Each.Name == Name) {
+                    FoundEntry = Each;
+                    FoundIt = true;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (!FoundIt) {
+        return false;
+    }
+    Entry = FoundEntry;
+    Start = At.fragment().position();
+    End = Start + At.fragment().length();
+    QTextBlock::iterator It = At;
+    while (It != Block.begin()) {
+        --It;
+        QTextFragment Fragment = It.fragment();
+        bool Holds = false;
+        for (const DocTagEntry& Each :
+             StackOf(Fragment.charFormat())) {
+            if (Each == FoundEntry) {
+                Holds = true;
+                break;
+            }
+        }
+        if (!Holds) {
+            break;
+        }
+        Start = Fragment.position();
+    }
+    It = At;
+    ++It;
+    while (!It.atEnd()) {
+        QTextFragment Fragment = It.fragment();
+        bool Holds = false;
+        for (const DocTagEntry& Each :
+             StackOf(Fragment.charFormat())) {
+            if (Each == FoundEntry) {
+                Holds = true;
+                break;
+            }
+        }
+        if (!Holds) {
+            break;
+        }
+        End = Fragment.position() + Fragment.length();
+        ++It;
+    }
+    return true;
+}
+
+/**
+ * @brief Replaces one link entry with an updated one over a range.
+ *
+ * A link lives in the stack when it wraps text, and in the
+ * marker property when it is a bare marker. Both are
+ * replaced here, so an edit of a reference's attributes
+ * reaches the link however it was inserted. The visible
+ * text is not changed: for an eref or relref the marker is
+ * a glyph that does not depend on the attributes, and for a
+ * wrapped xref the text is the link's content. A bare
+ * xref marker's text does depend on its form, so its caller
+ * replaces the text separately.
+ * @param Document The document.
+ * @param Start The range start.
+ * @param End The range end.
+ * @param OldEntry The entry to replace.
+ * @param UpdatedEntry The replacement entry.
+ */
+static void ReplaceLinkEntry(QTextDocument* Document, int Start, int End,
+                             const DocTagEntry& OldEntry,
+                             const DocTagEntry& UpdatedEntry)
+{
+    if (Document == nullptr || Start < 0 || End <= Start) {
+        return;
+    }
+    // Snapshot the fragment changes first: changing formats
+    // splits fragments, which would disturb a live walk.
+    struct FragmentChange
+    {
+        int From;
+        int To;
+        QTextCharFormat Format;
+    };
+    QVector<FragmentChange> Changes;
+    QTextBlock Block = Document->findBlock(Start);
+    while (Block.isValid() && Block.position() < End) {
+        for (QTextBlock::iterator It = Block.begin(); !It.atEnd(); ++It) {
+            QTextFragment Fragment = It.fragment();
+            int FragStart = Fragment.position();
+            int FragEnd = FragStart + Fragment.length();
+            int From = FragStart > Start ? FragStart : Start;
+            int To = FragEnd < End ? FragEnd : End;
+            if (From >= To) {
+                continue;
+            }
+            if (Fragment.charFormat()
+                    .property(DocOptionMarkerProperty)
+                    .isValid()) {
+                continue;
+            }
+            QTextCharFormat Format = Fragment.charFormat();
+            bool Changed = false;
+            // A bare marker: the entry lives in the marker
+            // property, not the stack.
+            QVariant MarkerValue = Format.property(DocMarkerProperty);
+            if (MarkerValue.isValid() &&
+                EntryFromVariant(MarkerValue) == OldEntry) {
+                Format.setProperty(DocMarkerProperty,
+                                   EntryToVariant(UpdatedEntry));
+                ApplyMarkerVisuals(Format, UpdatedEntry);
+                Changed = true;
+            }
+            // A wrapped link: the entry lives in the stack.
+            DocTagStack Stack = StackOf(Format);
+            for (int i = 0; i < Stack.size(); ++i) {
+                if (Stack[i] == OldEntry) {
+                    Stack[i] = UpdatedEntry;
+                    Format.setProperty(DocStackProperty,
+                                       StackToVariant(Stack));
+                    ApplyStackVisuals(Format, Stack);
+                    QVariant CurrentMarker =
+                        Format.property(DocMarkerProperty);
+                    if (CurrentMarker.isValid()) {
+                        ApplyMarkerVisuals(
+                            Format,
+                            EntryFromVariant(CurrentMarker));
+                    }
+                    Changed = true;
+                    break;
+                }
+            }
+            if (!Changed) {
+                continue;
+            }
+            FragmentChange Change;
+            Change.From = From;
+            Change.To = To;
+            Change.Format = Format;
+            Changes.append(Change);
+        }
+        Block = Block.next();
+    }
+    QTextCursor Guard(Document);
+    Guard.beginEditBlock();
+    for (const FragmentChange& Change : Changes) {
+        QTextCursor FragCursor(Document);
+        FragCursor.setPosition(Change.From);
+        FragCursor.setPosition(Change.To, QTextCursor::KeepAnchor);
+        FragCursor.setCharFormat(Change.Format);
+    }
+    Guard.endEditBlock();
+}
+
+/**
+ * @brief True when a name is one of the nine structured postal parts (Bug 367).
+ *
+ * The <postal> element holds either structured parts or
+ * <postalLine> elements (v3.rng). This mirrors DocModel's
+ * IsPostalPartName, which is file-static there and not
+ * visible here. The element name is never null for an
+ * element node; the caller checks the node kind.
+ * @param Name The element name.
+ * @return True for pobox, street, extaddr, cityarea, city,
+ *         region, code, country, or sortingcode.
+ */
+static bool IsContactPostalPartName(const QString& Name)
+{
+    return Name == QLatin1String("pobox") ||
+           Name == QLatin1String("street") ||
+           Name == QLatin1String("extaddr") ||
+           Name == QLatin1String("cityarea") ||
+           Name == QLatin1String("city") ||
+           Name == QLatin1String("region") ||
+           Name == QLatin1String("code") ||
+           Name == QLatin1String("country") ||
+           Name == QLatin1String("sortingcode");
+}
+
+/**
+ * @brief The index of the "address" entry in a tag stack (Bug 367).
+ * @param Stack The stack.
+ * @return The index, or -1 when the stack holds no address entry.
+ */
+static int AddressEntryIndex(const DocTagStack& Stack)
+{
+    for (int i = 0; i < Stack.size(); ++i) {
+        if (Stack[i].Name == QLatin1String("address")) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/**
+ * @brief A contact's <address> as the editor holds it (Bug 367).
+ *
+ * The postal lines are one per <postalLine>, or the structured
+ * parts in writer order (pobox, street, extaddr, cityarea,
+ * city, region, code, country, sortingcode) when the postal is
+ * structured, non-empty only — the same lines the author page
+ * shows (PostalLinesFromParts). The entries are kept so a
+ * rewrite preserves the attributes on the address and its
+ * fields. A postal written back from these lines is always
+ * <postalLine> elements: a structured postal becomes lines
+ * when the address is edited.
+ */
+struct ContactAddressValues
+{
+    QStringList PostalLines;
+    QVector<DocTagEntry> PostalLineEntries;
+    DocTagEntry PostalEntry;
+    bool HasPostal = false;
+    QString Phone;
+    DocTagEntry PhoneEntry;
+    bool HasPhone = false;
+    QString Facsimile;
+    DocTagEntry FacsimileEntry;
+    bool HasFacsimile = false;
+    QStringList Emails;
+    QVector<DocTagEntry> EmailEntries;
+    QString Uri;
+    DocTagEntry UriEntry;
+    bool HasUri = false;
+    DocTagEntry AddressEntry;
+    bool HasAddress = false;
+    int AddressStart = -1;
+    int AddressEnd = -1;
+};
+
+/**
+ * @brief Reads one contact's <address> from its runs (Bug 367).
+ *
+ * The contact's range holds the organization text and, when
+ * present, the address runs: each field's text with the
+ * address entry and the field's entry in its stack. Consecutive
+ * fragments with the same postalLine or email entry join into
+ * one line or address, and a fragment without that entry ends
+ * it, so the separator space between two lines or addresses
+ * keeps them apart. A soft break inside a field becomes a
+ * space, as it is a line break in a paragraph, not in a field
+ * value. Display-only option markers and marker runs (a
+ * comment, a break) carry no address content and end any open
+ * line, part, or email.
+ * @param Document The document.
+ * @param ContactStart The contact's first position.
+ * @param ContactEnd The contact's end position.
+ * @return The address values, empty when there is no address.
+ */
+static ContactAddressValues ContactAddressValuesAt(QTextDocument* Document,
+                                                    int ContactStart,
+                                                    int ContactEnd)
+{
+    ContactAddressValues Values;
+    if (Document == nullptr || ContactStart < 0 ||
+        ContactEnd <= ContactStart) {
+        return Values;
+    }
+    QTextBlock Block = Document->findBlock(ContactStart);
+    if (!Block.isValid()) {
+        return Values;
+    }
+    // Writer order for structured postal parts, as the author
+    // page shows them (PostalLinesFromParts).
+    static const char* PartOrder[] = {
+        "pobox", "street", "extaddr", "cityarea", "city", "region",
+        "code", "country", "sortingcode",
+    };
+    // Grouping state for a postal line, a structured part, and
+    // an email address: consecutive fragments with the same
+    // entry join into one value, and any other fragment ends it.
+    QString CurrentLine;
+    DocTagEntry CurrentLineEntry;
+    bool InLine = false;
+    QString CurrentPart;
+    DocTagEntry CurrentPartEntry;
+    QString CurrentPartName;
+    bool InPart = false;
+    QVector<QPair<QString, QString>> Parts;
+    QString CurrentEmail;
+    DocTagEntry CurrentEmailEntry;
+    bool InEmail = false;
+    auto FlushLine = [&]() {
+        if (InLine) {
+            Values.PostalLines.append(CurrentLine);
+            Values.PostalLineEntries.append(CurrentLineEntry);
+            CurrentLine.clear();
+            InLine = false;
+        }
+    };
+    auto FlushPart = [&]() {
+        if (InPart) {
+            Parts.append(
+                QPair<QString, QString>(CurrentPartName, CurrentPart));
+            CurrentPart.clear();
+            InPart = false;
+        }
+    };
+    auto FlushEmail = [&]() {
+        if (InEmail) {
+            Values.Emails.append(CurrentEmail);
+            Values.EmailEntries.append(CurrentEmailEntry);
+            CurrentEmail.clear();
+            InEmail = false;
+        }
+    };
+    for (QTextBlock::iterator It = Block.begin(); !It.atEnd(); ++It) {
+        QTextFragment Fragment = It.fragment();
+        int FragStart = Fragment.position();
+        int FragEnd = FragStart + Fragment.length();
+        if (FragEnd <= ContactStart || FragStart >= ContactEnd) {
+            continue;
+        }
+        QTextCharFormat Format = Fragment.charFormat();
+        if (Format.property(DocOptionMarkerProperty).isValid()) {
+            continue;
+        }
+        if (Format.property(DocMarkerProperty).isValid()) {
+            FlushLine();
+            FlushPart();
+            FlushEmail();
+            continue;
+        }
+        DocTagStack Stack = StackOf(Format);
+        int At = AddressEntryIndex(Stack);
+        if (At < 0) {
+            FlushLine();
+            FlushPart();
+            FlushEmail();
+            continue;
+        }
+        if (!Values.HasAddress) {
+            Values.HasAddress = true;
+            Values.AddressEntry = Stack[At];
+            Values.AddressStart = FragStart;
+        }
+        Values.AddressEnd = FragEnd;
+        QString Text = Fragment.text();
+        Text.replace(SoftBreakChar, QLatin1Char(' '));
+        if (At + 1 >= Stack.size()) {
+            // Text directly under <address>: stray whitespace
+            // between fields. It ends any open line, part, or
+            // email.
+            FlushLine();
+            FlushPart();
+            FlushEmail();
+            continue;
+        }
+        const DocTagEntry& Field = Stack[At + 1];
+        if (Field.Name == QLatin1String("postal")) {
+            if (!Values.HasPostal) {
+                Values.HasPostal = true;
+                Values.PostalEntry = Field;
+            }
+            if (At + 2 >= Stack.size()) {
+                // A separator between postal lines: whitespace
+                // directly under <postal>. It ends the line.
+                FlushLine();
+                FlushPart();
+                continue;
+            }
+            const DocTagEntry& Inner = Stack[At + 2];
+            if (Inner.Name == QLatin1String("postalLine")) {
+                FlushPart();
+                if (InLine && Inner == CurrentLineEntry) {
+                    CurrentLine += Text;
+                } else {
+                    FlushLine();
+                    CurrentLine = Text;
+                    CurrentLineEntry = Inner;
+                    InLine = true;
+                }
+                continue;
+            }
+            if (IsContactPostalPartName(Inner.Name)) {
+                FlushLine();
+                if (InPart && Inner == CurrentPartEntry) {
+                    CurrentPart += Text;
+                } else {
+                    FlushPart();
+                    CurrentPart = Text;
+                    CurrentPartEntry = Inner;
+                    CurrentPartName = Inner.Name;
+                    InPart = true;
+                }
+                continue;
+            }
+            FlushLine();
+            FlushPart();
+            continue;
+        }
+        // Any other field ends an open postal line or part.
+        FlushLine();
+        FlushPart();
+        if (Field.Name == QLatin1String("phone")) {
+            if (!Values.HasPhone) {
+                Values.HasPhone = true;
+                Values.PhoneEntry = Field;
+            }
+            Values.Phone += Text;
+            FlushEmail();
+            continue;
+        }
+        if (Field.Name == QLatin1String("facsimile")) {
+            if (!Values.HasFacsimile) {
+                Values.HasFacsimile = true;
+                Values.FacsimileEntry = Field;
+            }
+            Values.Facsimile += Text;
+            FlushEmail();
+            continue;
+        }
+        if (Field.Name == QLatin1String("uri")) {
+            if (!Values.HasUri) {
+                Values.HasUri = true;
+                Values.UriEntry = Field;
+            }
+            Values.Uri += Text;
+            FlushEmail();
+            continue;
+        }
+        if (Field.Name == QLatin1String("email")) {
+            if (InEmail && Field == CurrentEmailEntry) {
+                CurrentEmail += Text;
+            } else {
+                FlushEmail();
+                CurrentEmail = Text;
+                CurrentEmailEntry = Field;
+                InEmail = true;
+            }
+            continue;
+        }
+        FlushEmail();
+    }
+    FlushLine();
+    FlushPart();
+    FlushEmail();
+    // A structured postal shows as lines in writer order,
+    // non-empty only, as the author page shows them. A postal
+    // with <postalLine> children shows those lines instead.
+    if (Values.PostalLines.isEmpty() && !Parts.isEmpty()) {
+        for (const char* PartName : PartOrder) {
+            for (const QPair<QString, QString>& Part : Parts) {
+                if (Part.first == QLatin1String(PartName) &&
+                    !Part.second.trimmed().isEmpty()) {
+                    Values.PostalLines.append(Part.second.trimmed());
+                }
+            }
+        }
+    }
+    return Values;
+}
+
+/**
+ * @brief Builds a tag stack for one address run (Bug 367).
+ * @param ContactEntry The contact's entry.
+ * @param AddressEntry The address entry.
+ * @param Tail The entries under the address, outermost first.
+ * @return The stack.
+ */
+static DocTagStack AddressStack(const DocTagEntry& ContactEntry,
+                                const DocTagEntry& AddressEntry,
+                                const QVector<DocTagEntry>& Tail)
+{
+    DocTagStack Stack;
+    Stack.append(ContactEntry);
+    Stack.append(AddressEntry);
+    for (const DocTagEntry& Each : Tail) {
+        Stack.append(Each);
+    }
+    return Stack;
+}
+
+/**
+ * @brief Replaces one contact's <address> runs with new values (Bug 367).
+ *
+ * The runs for the five modeled fields (postal, phone,
+ * facsimile, email, uri) are replaced; any other run inside
+ * the address (a comment, stray text) is left in place. New
+ * runs carry the contact's entry, so the address opens and
+ * closes with the contact. Postal lines are separated by a
+ * space run under <postal>, and email addresses by a space
+ * run under <address>, or the write-back would join
+ * consecutive lines or addresses into one element. When every
+ * field is empty, the address runs go and no <address> is
+ * written; when there was no address and a field is filled,
+ * the runs create one. The fields are written in schema order:
+ * postal, phone, facsimile, email, uri. A structured postal
+ * is written back as <postalLine> elements, one per line. The
+ * entries on the address and its fields are reused where they
+ * exist, so their attributes survive a rewrite.
+ * @param Document The document.
+ * @param ContactStart The contact's first position.
+ * @param ContactEnd The contact's end position.
+ * @param ContactEntry The contact's entry, for the new runs' stacks.
+ * @param Values The new address values.
+ */
+static void ApplyContactAddress(QTextDocument* Document, int ContactStart,
+                                int ContactEnd,
+                                const DocTagEntry& ContactEntry,
+                                const ContactAddressValues& Values)
+{
+    if (Document == nullptr || ContactStart < 0 ||
+        ContactEnd <= ContactStart) {
+        return;
+    }
+    ContactAddressValues Current =
+        ContactAddressValuesAt(Document, ContactStart, ContactEnd);
+    DocTagEntry AddressEntry;
+    AddressEntry.Name = QStringLiteral("address");
+    if (Current.HasAddress) {
+        AddressEntry = Current.AddressEntry;
+    }
+    DocTagEntry PostalEntry;
+    PostalEntry.Name = QStringLiteral("postal");
+    if (Current.HasPostal) {
+        PostalEntry = Current.PostalEntry;
+    }
+    // The runs to insert, in schema order. A blank line or
+    // address is dropped, so empty fields write nothing.
+    QVector<QPair<DocTagStack, QString>> Runs;
+    QStringList PostalLines;
+    for (const QString& Line : Values.PostalLines) {
+        if (!Line.trimmed().isEmpty()) {
+            PostalLines.append(Line.trimmed());
+        }
+    }
+    for (int i = 0; i < PostalLines.size(); ++i) {
+        DocTagEntry LineEntry;
+        LineEntry.Name = QStringLiteral("postalLine");
+        if (i < Current.PostalLineEntries.size()) {
+            LineEntry = Current.PostalLineEntries[i];
+        }
+        if (i > 0) {
+            Runs.append(QPair<DocTagStack, QString>(
+                AddressStack(ContactEntry, AddressEntry,
+                             QVector<DocTagEntry>{PostalEntry}),
+                QStringLiteral(" ")));
+        }
+        Runs.append(QPair<DocTagStack, QString>(
+            AddressStack(ContactEntry, AddressEntry,
+                         QVector<DocTagEntry>{PostalEntry, LineEntry}),
+            PostalLines[i]));
+    }
+    QString Phone = Values.Phone.trimmed();
+    if (!Phone.isEmpty()) {
+        DocTagEntry PhoneEntry;
+        PhoneEntry.Name = QStringLiteral("phone");
+        if (Current.HasPhone) {
+            PhoneEntry = Current.PhoneEntry;
+        }
+        Runs.append(QPair<DocTagStack, QString>(
+            AddressStack(ContactEntry, AddressEntry,
+                         QVector<DocTagEntry>{PhoneEntry}),
+            Phone));
+    }
+    QString Facsimile = Values.Facsimile.trimmed();
+    if (!Facsimile.isEmpty()) {
+        DocTagEntry FacsimileEntry;
+        FacsimileEntry.Name = QStringLiteral("facsimile");
+        if (Current.HasFacsimile) {
+            FacsimileEntry = Current.FacsimileEntry;
+        }
+        Runs.append(QPair<DocTagStack, QString>(
+            AddressStack(ContactEntry, AddressEntry,
+                         QVector<DocTagEntry>{FacsimileEntry}),
+            Facsimile));
+    }
+    QStringList Emails;
+    for (const QString& Email : Values.Emails) {
+        if (!Email.trimmed().isEmpty()) {
+            Emails.append(Email.trimmed());
+        }
+    }
+    for (int i = 0; i < Emails.size(); ++i) {
+        DocTagEntry EmailEntry;
+        EmailEntry.Name = QStringLiteral("email");
+        if (i < Current.EmailEntries.size()) {
+            EmailEntry = Current.EmailEntries[i];
+        }
+        if (i > 0) {
+            Runs.append(QPair<DocTagStack, QString>(
+                AddressStack(ContactEntry, AddressEntry,
+                             QVector<DocTagEntry>()),
+                QStringLiteral(" ")));
+        }
+        Runs.append(QPair<DocTagStack, QString>(
+            AddressStack(ContactEntry, AddressEntry,
+                         QVector<DocTagEntry>{EmailEntry}),
+            Emails[i]));
+    }
+    QString Uri = Values.Uri.trimmed();
+    if (!Uri.isEmpty()) {
+        DocTagEntry UriEntry;
+        UriEntry.Name = QStringLiteral("uri");
+        if (Current.HasUri) {
+            UriEntry = Current.UriEntry;
+        }
+        Runs.append(QPair<DocTagStack, QString>(
+            AddressStack(ContactEntry, AddressEntry,
+                         QVector<DocTagEntry>{UriEntry}),
+            Uri));
+    }
+    // The modeled runs to delete, as contiguous spans, and
+    // where the new runs go: the first deleted span's start,
+    // or the address start when there is an address with no
+    // modeled runs, or the contact end when there is no address.
+    struct Span
+    {
+        int Start;
+        int End;
+    };
+    QVector<Span> DeleteSpans;
+    int InsertPos = -1;
+    QTextBlock Block = Document->findBlock(ContactStart);
+    if (!Block.isValid()) {
+        return;
+    }
+    int SpanStart = -1;
+    int SpanEnd = -1;
+    auto FlushSpan = [&]() {
+        if (SpanStart >= 0) {
+            DeleteSpans.append(Span{SpanStart, SpanEnd});
+            SpanStart = -1;
+        }
+    };
+    for (QTextBlock::iterator It = Block.begin(); !It.atEnd(); ++It) {
+        QTextFragment Fragment = It.fragment();
+        int FragStart = Fragment.position();
+        int FragEnd = FragStart + Fragment.length();
+        if (FragEnd <= ContactStart || FragStart >= ContactEnd) {
+            continue;
+        }
+        QTextCharFormat Format = Fragment.charFormat();
+        if (Format.property(DocOptionMarkerProperty).isValid()) {
+            continue;
+        }
+        // A marker run (a comment) and any unmodeled element
+        // are preserved: they end a deletion span but are not
+        // deleted.
+        bool IsMarker = Format.property(DocMarkerProperty).isValid();
+        DocTagStack Stack = StackOf(Format);
+        int At = AddressEntryIndex(Stack);
+        bool DeleteIt = false;
+        if (!IsMarker && At >= 0) {
+            if (At + 1 >= Stack.size()) {
+                // Text directly under <address>: a separator
+                // or stray whitespace goes; real text stays.
+                if (Fragment.text().trimmed().isEmpty()) {
+                    DeleteIt = true;
+                }
+            } else {
+                const QString& FieldName = Stack[At + 1].Name;
+                if (FieldName == QLatin1String("postal")) {
+                    if (At + 2 >= Stack.size()) {
+                        // A separator under <postal>.
+                        if (Fragment.text().trimmed().isEmpty()) {
+                            DeleteIt = true;
+                        }
+                    } else {
+                        // A postal line or a structured part.
+                        DeleteIt = true;
+                    }
+                } else if (FieldName == QLatin1String("phone") ||
+                           FieldName == QLatin1String("facsimile") ||
+                           FieldName == QLatin1String("email") ||
+                           FieldName == QLatin1String("uri")) {
+                    DeleteIt = true;
+                }
+            }
+        }
+        if (DeleteIt) {
+            if (SpanStart < 0) {
+                SpanStart = FragStart;
+            }
+            SpanEnd = FragEnd;
+        } else {
+            FlushSpan();
+        }
+    }
+    FlushSpan();
+    if (!DeleteSpans.isEmpty()) {
+        InsertPos = DeleteSpans.first().Start;
+    } else if (Current.HasAddress) {
+        InsertPos = Current.AddressStart;
+    } else {
+        InsertPos = ContactEnd;
+    }
+    if (Runs.isEmpty() && DeleteSpans.isEmpty()) {
+        return;
+    }
+    QTextCursor Cursor(Document);
+    Cursor.beginEditBlock();
+    // Delete last to first, so earlier spans keep their positions.
+    for (int i = DeleteSpans.size() - 1; i >= 0; --i) {
+        QTextCursor Delete(Document);
+        Delete.setPosition(DeleteSpans[i].Start);
+        Delete.setPosition(DeleteSpans[i].End, QTextCursor::KeepAnchor);
+        Delete.removeSelectedText();
+    }
+    Cursor.setPosition(InsertPos);
+    for (const QPair<DocTagStack, QString>& Run : Runs) {
+        Cursor.insertText(Run.second, FormatForStack(Run.first));
+    }
+    Cursor.endEditBlock();
+}
+
+/**
+ * @brief The form a cross-reference entry currently shows.
+ *
+ * A counter form carries format="counter". A section form
+ * carries a section, with sectionFormat "bare" for the bare
+ * form and "of" (or nothing, the default) for the "of" form.
+ * Anything else is the link-text form when the reference
+ * wraps text, and the bracket form when it is a bare marker.
+ * @param Entry The cross-reference entry.
+ * @param IsBareMarker True when the reference is a bare
+ *        marker rather than wrapped text.
+ * @return The form the entry shows.
+ */
+static TextEditor::XrefForm FormOfEntry(const DocTagEntry& Entry,
+                                        bool IsBareMarker)
+{
+    if (AttributeOf(Entry.Attributes, QStringLiteral("format")) ==
+        QLatin1String("counter")) {
+        return TextEditor::XrefForm::Counter;
+    }
+    QString Section =
+        AttributeOf(Entry.Attributes, QStringLiteral("section"));
+    if (!Section.isEmpty()) {
+        if (AttributeOf(Entry.Attributes,
+                        QStringLiteral("sectionFormat")) ==
+            QLatin1String("bare")) {
+            return TextEditor::XrefForm::SectionBare;
+        }
+        return TextEditor::XrefForm::SectionOf;
+    }
+    if (!IsBareMarker) {
+        return TextEditor::XrefForm::LinkText;
+    }
+    return TextEditor::XrefForm::Bracket;
+}
+
+/**
+ * @brief Sets a cross-reference entry's form attributes.
+ *
+ * The target is left alone; only format, section, and
+ * sectionFormat change. Bracket and Link text carry no form
+ * attributes. A section form carries the section and its
+ * sectionFormat ("of" or "bare"). A counter form carries
+ * format="counter" and no section. The same mapping as
+ * InsertXref, so an edit and an insert agree.
+ * @param Entry The entry to change.
+ * @param Form The form to set.
+ * @param Section The section number, for a section form.
+ */
+static void ApplyXrefForm(DocTagEntry& Entry, TextEditor::XrefForm Form,
+                          const QString& Section)
+{
+    if (Form == TextEditor::XrefForm::SectionOf) {
+        SetTagAttribute(Entry.Attributes, QStringLiteral("section"),
+                        Section);
+        SetTagAttribute(Entry.Attributes,
+                        QStringLiteral("sectionFormat"),
+                        QStringLiteral("of"));
+        SetTagAttribute(Entry.Attributes, QStringLiteral("format"),
+                        QString());
+    } else if (Form == TextEditor::XrefForm::SectionBare) {
+        SetTagAttribute(Entry.Attributes, QStringLiteral("section"),
+                        Section);
+        SetTagAttribute(Entry.Attributes,
+                        QStringLiteral("sectionFormat"),
+                        QStringLiteral("bare"));
+        SetTagAttribute(Entry.Attributes, QStringLiteral("format"),
+                        QString());
+    } else if (Form == TextEditor::XrefForm::Counter) {
+        SetTagAttribute(Entry.Attributes, QStringLiteral("format"),
+                        QStringLiteral("counter"));
+        SetTagAttribute(Entry.Attributes, QStringLiteral("section"),
+                        QString());
+        SetTagAttribute(Entry.Attributes,
+                        QStringLiteral("sectionFormat"), QString());
+    } else {
+        SetTagAttribute(Entry.Attributes, QStringLiteral("format"),
+                        QString());
+        SetTagAttribute(Entry.Attributes, QStringLiteral("section"),
+                        QString());
+        SetTagAttribute(Entry.Attributes,
+                        QStringLiteral("sectionFormat"), QString());
+    }
 }
 
 /**
@@ -9374,6 +10637,9 @@ void TextEditor::SetBodyNodes(const QVector<xmlNodePtr>& Nodes)
                 InsertListNode(Cursor, Node);
             } else if (IsSourceNode(Node)) {
                 InsertSourceNode(Cursor, Node);
+            } else if (DocDocument::NodeNameEquals(Node, "aside") ||
+                       DocDocument::NodeNameEquals(Node, "blockquote")) {
+                InsertContainerNode(Cursor, Node);
             } else {
                 InsertNodeRuns(Cursor, Node);
             }
@@ -9732,6 +10998,47 @@ QVector<xmlNodePtr> TextEditor::BodyNodes(int KeepFigureIndex) const
             }
             continue;
         }
+        if (IsContainerBlock(Block)) {
+            // Consecutive blocks of one aside or blockquote,
+            // with the same kind and group, are one element;
+            // each block is one <t> child of it. Blank
+            // paragraphs drop, by the blank rule.
+            QString Kind = ContainerKindOf(Block);
+            int Group = Block.blockFormat()
+                            .property(DocContainerGroupProperty)
+                            .toInt();
+            QVector<QPair<QString, QString>> Attributes =
+                AttributesFromVariant(
+                    Block.blockFormat().property(DocContainerProperty));
+            xmlNodePtr ContainerNode = NewNode(
+                Kind == QLatin1String("aside") ? "aside" : "blockquote");
+            SetNodeAttributes(ContainerNode, Attributes);
+            while (Block.isValid() && IsContainerBlock(Block) &&
+                   ContainerKindOf(Block) == Kind &&
+                   Block.blockFormat()
+                           .property(DocContainerGroupProperty)
+                           .toInt() == Group) {
+                xmlNodePtr TNode = NodeFromBlock(Block);
+                if (!NodeIsBlank(TNode)) {
+                    xmlAddChild(ContainerNode, TNode);
+                } else {
+                    xmlFreeNode(TNode);
+                }
+                Block = Block.next();
+            }
+            // An empty element is dropped, except an aside
+            // carrying attributes: an empty aside is valid
+            // (zeroOrMore), so an anchored aside is kept. An
+            // empty blockquote is not valid (oneOrMore), so it
+            // drops even with attributes.
+            if (ContainerNode->children != nullptr ||
+                (Kind == QLatin1String("aside") && !Attributes.isEmpty())) {
+                Nodes.append(ContainerNode);
+            } else {
+                xmlFreeNode(ContainerNode);
+            }
+            continue;
+        }
         QTextList* List = Block.textList();
         QVariant KindValue = Block.blockFormat().property(DocListKindProperty);
         // A block belongs to a bulleted, numbered, or inline list
@@ -10018,6 +11325,43 @@ static bool ElementHasContent(const QTextBlock& Block, bool Source)
     return false;
 }
 
+/**
+ * @brief True when an aside or blockquote element holds any
+ *        real content (Bugs 360/361).
+ *
+ * Walks the region from its first block; a block with
+ * non-gear text counts as content. An element whose every
+ * block is empty carries no gear (Bug 536 pattern).
+ * @param Block A block of the element.
+ * @return True when any block of the element holds text.
+ */
+static bool ContainerElementHasContent(const QTextBlock& Block)
+{
+    QTextBlock First = Block;
+    while (First.previous().isValid() &&
+           IsContainerBlock(First.previous()) &&
+           ContainerKindOf(First.previous()) == ContainerKindOf(Block) &&
+           First.previous().blockFormat()
+                   .property(DocContainerGroupProperty)
+                   .toInt() ==
+               Block.blockFormat().property(DocContainerGroupProperty).toInt()) {
+        First = First.previous();
+    }
+    QString Kind = ContainerKindOf(First);
+    int Group = First.blockFormat().property(DocContainerGroupProperty).toInt();
+    for (QTextBlock At = First; At.isValid(); At = At.next()) {
+        if (!IsContainerBlock(At) || ContainerKindOf(At) != Kind ||
+            At.blockFormat().property(DocContainerGroupProperty).toInt() !=
+                Group) {
+            break;
+        }
+        if (BlockHasNonGearText(At)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void TextEditor::UpdateOptionMarkers()
 {
     QTextDocument* Document = _TextEdit->document();
@@ -10055,6 +11399,12 @@ void TextEditor::UpdateOptionMarkers()
             // "list", "ul", "ol", and "dl" all carry options.
             FirstList = true;
         }
+        bool FirstContainer = false;
+        QString ContainerKind;
+        if (!FirstSource && !FirstList && IsFirstContainerBlock(Block)) {
+            ContainerKind = ContainerKindOf(Block);
+            FirstContainer = true;
+        }
         // Bug 536: a block whose list or sourcecode was deleted
         // out from under it keeps stale properties, so it still
         // looks like a first list or source block -- but its
@@ -10070,6 +11420,9 @@ void TextEditor::UpdateOptionMarkers()
         if (FirstList && !ElementHasContent(Block, false)) {
             FirstList = false;
         }
+        if (FirstContainer && !ContainerElementHasContent(Block)) {
+            FirstContainer = false;
+        }
         if (FirstSource) {
             Attributes = AttributesFromVariant(
                 Block.blockFormat().property(DocSourceProperty));
@@ -10082,6 +11435,13 @@ void TextEditor::UpdateOptionMarkers()
                 Block.blockFormat().property(DocListProperty));
             DocWantedGear Gear;
             Gear.Kind = ListKind;
+            Gear.Attributes = Attributes;
+            WantedGears.append(Gear);
+        } else if (FirstContainer) {
+            Attributes = AttributesFromVariant(
+                Block.blockFormat().property(DocContainerProperty));
+            DocWantedGear Gear;
+            Gear.Kind = ContainerKind;
             Gear.Attributes = Attributes;
             WantedGears.append(Gear);
         } else {
@@ -10359,13 +11719,18 @@ void TextEditor::OnContextMenuRequested(const QPoint& Pos)
     Menu->addSeparator();
     AddSpellActions(Menu, At);
     AddSourceOptionsActions(Menu, At);
+    AddContainerOptionsActions(Menu, At);
     AddListOptionsActions(Menu, At);
+    AddListItemOptionsActions(Menu, At);
     AddTableOptionsActions(Menu, At);
     AddFigureOptionsActions(Menu, At);
     AddTagActions(Menu);
-    AddReferenceActions(Menu);
     AddRenameLinkAction(Menu, At);
     AddEditIrefAction(Menu, At);
+    AddEditErefAction(Menu, At);
+    AddEditRelrefAction(Menu, At);
+    AddEditXrefFormAction(Menu, At);
+    AddInlineAttributeActions(Menu, At);
     bool CoveredMarkers = SelectionCoversOptionMarker(
         _TextEdit->document(), _TextEdit->textCursor());
     Menu->exec(_TextEdit->viewport()->mapToGlobal(At));
@@ -10500,6 +11865,39 @@ static bool TouchesSourceCode(QTextDocument* Document,
 }
 
 /**
+ * @brief True when the cursor or selection touches an aside or
+ *        blockquote block (Bugs 360/361).
+ *
+ * Mirrors TouchesSourceCode: a bare cursor counts its own block;
+ * a selection counts any block it spans. Used by the Blocks
+ * menu so an aside or blockquote is never offered inside
+ * another container, and by the insert guard.
+ * @param Document The document.
+ * @param Cursor The cursor or selection.
+ * @return True when a container block is touched.
+ */
+static bool TouchesContainer(QTextDocument* Document,
+                             const QTextCursor& Cursor)
+{
+    auto Consider = [](const QTextBlock& Block) {
+        return IsContainerBlock(Block);
+    };
+    if (!Cursor.hasSelection()) {
+        return Consider(Cursor.block());
+    }
+    int Start = Cursor.selectionStart();
+    int End = Cursor.selectionEnd();
+    QTextBlock Block = Document->findBlock(Start);
+    while (Block.isValid() && Block.position() < End) {
+        if (Consider(Block)) {
+            return true;
+        }
+        Block = Block.next();
+    }
+    return false;
+}
+
+/**
  * @brief Cleans highlighted text into a reference name.
  *
  * Line breaks become spaces, surrounding brackets and quotes
@@ -10568,69 +11966,118 @@ static QString RfcReferenceAnchor(const QString& Text)
 }
 
 /**
- * @brief The reference list with this name, at any level, or nullptr.
- * @param Document The document, borrowed.
- * @param Name The list name.
- * @return The list node, borrowed, or nullptr.
+ * @brief One bibliography entry for the Reference menu: its anchor and its label.
  */
-static xmlNodePtr FindReferenceList(const DocDocument* Document,
-                                    const QString& Name)
+struct DocBibEntry
 {
-    if (Document == nullptr) {
-        return nullptr;
-    }
-    for (const QString& Path : Document->ReferenceGroupPaths()) {
-        xmlNodePtr Group = Document->ReferenceGroupAtPath(Path);
-        if (Group != nullptr &&
-            DocDocument::ChildText(Group, "name") == Name) {
-            return Group;
-        }
-    }
-    return nullptr;
-}
+    QString Anchor;
+    QString Label;
+};
 
 /**
- * @brief The citable entries of a list, anchor and label each.
+ * @brief The citable references in the document's bibliography.
  *
- * <reference> entries by anchor and outline label; <xi:include>
- * entries by the anchor their href carries. Entries with no
- * anchor cannot be cited and are left out.
- * @param Group The <references> node, borrowed.
- * @param Cache The bibliography cache, borrowed, or nullptr:
- * an included reference's anchor comes from its cached file
- * when it is cached, and from the file name otherwise.
- * @return The entries, in list order.
+ * Every <references> list in the document, in document order:
+ * a flat References list, nested Normative and Informative
+ * lists, and any other list the document holds. Each list
+ * contributes its direct <reference> entries, the entries
+ * inside its <referencegroup> elements, and its <xi:include>
+ * entries, in list order. Entries with no anchor cannot be
+ * cited and are left out, and an anchor listed twice is kept
+ * once, at its first place. The label shows what the reader
+ * sees: the display name where a displayreference maps the
+ * anchor, with the anchor after it in brackets, so the author
+ * can tell entries apart; without a mapping the label leads
+ * with the anchor itself.
+ * @param Document The document, borrowed.
+ * @param Cache The bibliography cache, borrowed, or nullptr.
+ * @return The entries, in document order.
  */
-static QVector<QPair<QString, QString>> ReferenceListEntries(
-    xmlNodePtr Group, const BibCache* Cache)
+static QVector<DocBibEntry> BibliographyEntries(const DocDocument* Document,
+                                                const BibCache* Cache)
 {
-    QVector<QPair<QString, QString>> Entries;
-    if (Group == nullptr) {
+    QVector<DocBibEntry> Entries;
+    if (Document == nullptr) {
         return Entries;
     }
-    for (xmlNodePtr Entry : DocDocument::ReferenceEntries(Group)) {
-        QString Anchor =
-            DocDocument::NodeAttribute(Entry, "anchor").trimmed();
-        if (Anchor.isEmpty()) {
+    QSet<QString> Seen;
+    auto AddEntry = [&](const QString& Anchor, const QString& Label) {
+        if (Anchor.isEmpty() || Seen.contains(Anchor)) {
+            return;
+        }
+        Seen.insert(Anchor);
+        DocBibEntry Entry;
+        Entry.Anchor = Anchor;
+        Entry.Label = Label;
+        Entries.append(Entry);
+    };
+    auto LabelForEntry = [&](xmlNodePtr Entry, const QString& Anchor) {
+        QString DisplayName = Document->DisplayNameForAnchor(Anchor);
+        QString Label =
+            DocDocument::ReferenceLabel(Entry, DisplayName);
+        if (!DisplayName.isEmpty()) {
+            Label += QStringLiteral(" [") + Anchor +
+                QStringLiteral("]");
+        }
+        return Label;
+    };
+    for (const QString& Path : Document->ReferenceGroupPaths()) {
+        xmlNodePtr Group = Document->ReferenceGroupAtPath(Path);
+        if (Group == nullptr) {
             continue;
         }
-        Entries.append(qMakePair(Anchor, DocDocument::ReferenceLabel(Entry)));
-    }
-    for (xmlNodePtr Include : DocDocument::ReferenceIncludeNodes(Group)) {
-        QString Href = DocDocument::NodeAttribute(Include, "href");
-        // The cached file carries the real anchor (BCP14, not
-        // BCP.14 from the file name); the derived anchor is
-        // only the fallback until it is fetched.
-        QString CachedAnchor = Cache != nullptr
-            ? Cache->CachedAnchor(Href)
-            : QString();
-        QString Anchor = CachedAnchor.isEmpty()
-            ? DocDocument::ReferenceAnchorFromIncludeHref(Href)
-            : CachedAnchor;
-        if (Anchor.isEmpty()) {
-            continue;
+        for (xmlNodePtr Entry : DocDocument::ReferenceEntries(Group)) {
+            QString Anchor =
+                DocDocument::NodeAttribute(Entry, "anchor").trimmed();
+            AddEntry(Anchor, LabelForEntry(Entry, Anchor));
         }
-        Entries.append(qMakePair(Anchor, Anchor));
+        for (xmlNodePtr Inner :
+             DocDocument::ReferenceGroupEntries(Group)) {
+            for (xmlNodePtr Entry :
+                 DocDocument::ReferenceEntries(Inner)) {
+                QString Anchor = DocDocument::NodeAttribute(Entry, "anchor")
+                                     .trimmed();
+                AddEntry(Anchor, LabelForEntry(Entry, Anchor));
+            }
+        }
+        for (xmlNodePtr Include :
+             DocDocument::ReferenceIncludeNodes(Group)) {
+            QString Href = DocDocument::NodeAttribute(Include, "href");
+            QString CachedAnchor = Cache != nullptr
+                ? Cache->CachedAnchor(Href)
+                : QString();
+            QString Anchor = CachedAnchor.isEmpty()
+                ? DocDocument::ReferenceAnchorFromIncludeHref(Href)
+                : CachedAnchor;
+            if (Anchor.isEmpty() || Seen.contains(Anchor)) {
+                continue;
+            }
+            QString DisplayName = Document->DisplayNameForAnchor(Anchor);
+            // The included file is not loaded into the document,
+            // so the cache is the only source of its title. When
+            // the cache has one, show it the way a direct entry
+            // shows its title (Bug 584: when an entry has no title
+            // in the document, also show the reference, the title
+            // from the cache). Without a cached title the label
+            // is unchanged.
+            QString CachedTitle = Cache != nullptr
+                ? Cache->CachedTitle(Href).trimmed()
+                : QString();
+            QString Label;
+            if (CachedTitle.isEmpty()) {
+                Label = DisplayName.isEmpty()
+                    ? Anchor
+                    : DisplayName + QStringLiteral(" [") + Anchor +
+                        QStringLiteral("]");
+            } else if (DisplayName.isEmpty()) {
+                Label = Anchor + QStringLiteral(" - ") + CachedTitle;
+            } else {
+                Label = DisplayName + QStringLiteral(" - ") +
+                    CachedTitle + QStringLiteral(" [") + Anchor +
+                    QStringLiteral("]");
+            }
+            AddEntry(Anchor, Label);
+        }
     }
     return Entries;
 }
@@ -10717,6 +12164,520 @@ void TextEditor::AddRenameLinkAction(QMenu* Menu, const QPoint& Pos)
         Cursor.endEditBlock();
         _TextEdit->setTextCursor(Cursor);
     });
+}
+
+// Forward declaration: defined after EditInlineElement, but the
+// cross-reference form edit below needs it.
+static void PlaceCaretAfterTag(QTextEdit* Edit, int End, const QString& Tag);
+
+/**
+ * @brief Adds the "Edit external link..." action for an eref at the click point.
+ *
+ * An external link is a target plus its brackets. The target
+ * stays a typed field (Bug 370: a web address is still
+ * typed). Brackets defaults to "none", so picking "none"
+ * removes the attribute. A blank target is refused.
+ * @param Menu The menu.
+ * @param Pos The click point, in the edit's coordinates.
+ */
+void TextEditor::AddEditErefAction(QMenu* Menu, const QPoint& Pos)
+{
+    if (_Document == nullptr) {
+        return;
+    }
+    QTextCursor At = _TextEdit->cursorForPosition(Pos);
+    int Start, End;
+    QString LinkName;
+    DocTagEntry LinkEntry;
+    if (!LinkRangeAt(_TextEdit->document(), At.position(), Start, End,
+                     LinkName, LinkEntry)) {
+        return;
+    }
+    if (LinkName != QLatin1String("eref")) {
+        return;
+    }
+    QString CurrentTarget =
+        AttributeOf(LinkEntry.Attributes, QStringLiteral("target"));
+    QString CurrentBrackets =
+        AttributeOf(LinkEntry.Attributes, QStringLiteral("brackets"));
+    QAction* Action = Menu->addAction(tr("Edit external link..."));
+    connect(Action, &QAction::triggered, this,
+            [this, Start, End, LinkEntry, CurrentTarget, CurrentBrackets]() {
+        bool Ok = false;
+        QString NewTarget = QInputDialog::getText(
+            this, tr("Edit external link"),
+            tr("Web address (for example https://example.com):"),
+            QLineEdit::Normal, CurrentTarget, &Ok);
+        if (!Ok) {
+            return;
+        }
+        if (NewTarget.trimmed().isEmpty()) {
+            QMessageBox::information(
+                this, tr("Edit external link"),
+                tr("An external link needs a target. To remove it, "
+                   "select the whole link and press Delete."));
+            return;
+        }
+        QStringList Brackets;
+        Brackets.append(QStringLiteral("none"));
+        Brackets.append(QStringLiteral("angle"));
+        QString Current = CurrentBrackets.isEmpty()
+                              ? QStringLiteral("none") : CurrentBrackets;
+        int CurrentIndex = Brackets.indexOf(Current);
+        if (CurrentIndex < 0) {
+            CurrentIndex = 0;
+        }
+        QString NewBrackets = QInputDialog::getItem(
+            this, tr("Edit external link"), tr("Brackets:"), Brackets,
+            CurrentIndex, false, &Ok);
+        if (!Ok) {
+            return;
+        }
+        DocTagEntry Updated = LinkEntry;
+        SetTagAttribute(Updated.Attributes, QStringLiteral("target"),
+                        NewTarget.trimmed());
+        SetTagAttribute(Updated.Attributes, QStringLiteral("brackets"),
+                        NewBrackets == QLatin1String("none")
+                            ? QString() : NewBrackets);
+        if (Updated == LinkEntry) {
+            return;
+        }
+        ReplaceLinkEntry(_TextEdit->document(), Start, End, LinkEntry,
+                         Updated);
+    });
+}
+
+/**
+ * @brief Adds the "Edit relative reference..." action for a relref at the click point.
+ *
+ * A relative reference is a target, a section, a display
+ * format, and a relative URI. The target stays a typed
+ * field (no picker: the picker is blocked on Doug's Pass 2
+ * decision). The section is required by the schema, so a
+ * blank section is refused. displayFormat defaults to
+ * "of", so picking "of" removes the attribute; relative is
+ * free text, and an empty value removes it.
+ * @param Menu The menu.
+ * @param Pos The click point, in the edit's coordinates.
+ */
+void TextEditor::AddEditRelrefAction(QMenu* Menu, const QPoint& Pos)
+{
+    if (_Document == nullptr) {
+        return;
+    }
+    QTextCursor At = _TextEdit->cursorForPosition(Pos);
+    int Start, End;
+    QString LinkName;
+    DocTagEntry LinkEntry;
+    if (!LinkRangeAt(_TextEdit->document(), At.position(), Start, End,
+                     LinkName, LinkEntry)) {
+        return;
+    }
+    if (LinkName != QLatin1String("relref")) {
+        return;
+    }
+    QString CurrentTarget =
+        AttributeOf(LinkEntry.Attributes, QStringLiteral("target"));
+    QString CurrentSection =
+        AttributeOf(LinkEntry.Attributes, QStringLiteral("section"));
+    QString CurrentDisplayFormat =
+        AttributeOf(LinkEntry.Attributes, QStringLiteral("displayFormat"));
+    QString CurrentRelative =
+        AttributeOf(LinkEntry.Attributes, QStringLiteral("relative"));
+    QAction* Action = Menu->addAction(tr("Edit relative reference..."));
+    connect(Action, &QAction::triggered, this,
+            [this, Start, End, LinkEntry, CurrentTarget, CurrentSection,
+             CurrentDisplayFormat, CurrentRelative]() {
+        bool Ok = false;
+        QString NewTarget = QInputDialog::getText(
+            this, tr("Edit relative reference"),
+            tr("Target (a reference in the bibliography):"),
+            QLineEdit::Normal, CurrentTarget, &Ok);
+        if (!Ok) {
+            return;
+        }
+        if (NewTarget.trimmed().isEmpty()) {
+            QMessageBox::information(
+                this, tr("Edit relative reference"),
+                tr("A relative reference needs a target. To remove "
+                   "it, select the whole reference and press Delete."));
+            return;
+        }
+        QString NewSection = QInputDialog::getText(
+            this, tr("Edit relative reference"),
+            tr("Section or page in the document (for example 3.1, "
+               "or 42 for a page):"),
+            QLineEdit::Normal, CurrentSection, &Ok);
+        if (!Ok) {
+            return;
+        }
+        if (NewSection.trimmed().isEmpty()) {
+            QMessageBox::information(
+                this, tr("Edit relative reference"),
+                tr("A relative reference needs a section. To remove "
+                   "it, select the whole reference and press Delete."));
+            return;
+        }
+        QStringList Formats;
+        Formats.append(QStringLiteral("of"));
+        Formats.append(QStringLiteral("comma"));
+        Formats.append(QStringLiteral("parens"));
+        Formats.append(QStringLiteral("bare"));
+        QString CurrentFormat = CurrentDisplayFormat.isEmpty()
+                                    ? QStringLiteral("of")
+                                    : CurrentDisplayFormat;
+        int CurrentIndex = Formats.indexOf(CurrentFormat);
+        if (CurrentIndex < 0) {
+            CurrentIndex = 0;
+        }
+        QString NewDisplayFormat = QInputDialog::getItem(
+            this, tr("Edit relative reference"), tr("Display format:"),
+            Formats, CurrentIndex, false, &Ok);
+        if (!Ok) {
+            return;
+        }
+        QString NewRelative = QInputDialog::getText(
+            this, tr("Edit relative reference"), tr("Relative:"),
+            QLineEdit::Normal, CurrentRelative, &Ok);
+        if (!Ok) {
+            return;
+        }
+        DocTagEntry Updated = LinkEntry;
+        SetTagAttribute(Updated.Attributes, QStringLiteral("target"),
+                        NewTarget.trimmed());
+        SetTagAttribute(Updated.Attributes, QStringLiteral("section"),
+                        NewSection.trimmed());
+        SetTagAttribute(Updated.Attributes,
+                        QStringLiteral("displayFormat"),
+                        NewDisplayFormat == QLatin1String("of")
+                            ? QString() : NewDisplayFormat);
+        SetTagAttribute(Updated.Attributes, QStringLiteral("relative"),
+                        NewRelative.trimmed());
+        if (Updated == LinkEntry) {
+            return;
+        }
+        ReplaceLinkEntry(_TextEdit->document(), Start, End, LinkEntry,
+                         Updated);
+    });
+}
+
+/**
+ * @brief Adds the "Edit cross-reference form..." action for an xref at the click point.
+ *
+ * Only the form changes (format, sectionFormat, section),
+ * reusing PickXrefForm, which starts at the reference's
+ * current form with its current section. The target is left
+ * alone: the target picker is blocked on Doug's Pass 2
+ * decision. A bare marker's visible text is the form, so it
+ * is replaced with the new form's text; a wrapped
+ * reference's text is its content, so only the entry
+ * changes. Picking Link text for a bare marker leaves it a
+ * bare marker showing the bracket form, since a marker has
+ * no text to wrap.
+ * @param Menu The menu.
+ * @param Pos The click point, in the edit's coordinates.
+ */
+void TextEditor::AddEditXrefFormAction(QMenu* Menu, const QPoint& Pos)
+{
+    if (_Document == nullptr) {
+        return;
+    }
+    QTextCursor At = _TextEdit->cursorForPosition(Pos);
+    int Start, End;
+    QString LinkName;
+    DocTagEntry LinkEntry;
+    if (!LinkRangeAt(_TextEdit->document(), At.position(), Start, End,
+                     LinkName, LinkEntry)) {
+        return;
+    }
+    if (LinkName != QLatin1String("xref")) {
+        return;
+    }
+    // Whether the reference is a bare marker: a marker
+    // property at the range start holds the same entry.
+    QVariant MarkerValue =
+        MarkerAtPosition(_TextEdit->document(), Start);
+    bool IsBareMarker = MarkerValue.isValid() &&
+                        EntryFromVariant(MarkerValue) == LinkEntry;
+    QString Target =
+        AttributeOf(LinkEntry.Attributes, QStringLiteral("target"));
+    QString Section =
+        AttributeOf(LinkEntry.Attributes, QStringLiteral("section"));
+    XrefForm CurrentForm = FormOfEntry(LinkEntry, IsBareMarker);
+    // The reference's current visible text, for the Link text
+    // choice.
+    QTextCursor Range(_TextEdit->document());
+    Range.setPosition(Start);
+    Range.setPosition(End, QTextCursor::KeepAnchor);
+    QString CurrentText = Range.selectedText();
+    QAction* Action = Menu->addAction(tr("Edit cross-reference form..."));
+    connect(Action, &QAction::triggered, this,
+            [this, Start, End, LinkEntry, Target, Section, CurrentForm,
+             IsBareMarker, CurrentText]() {
+        XrefForm Form = CurrentForm;
+        QString NewSection;
+        if (!PickXrefForm(this, Target, CurrentText, Form, NewSection,
+                          CurrentForm, Section)) {
+            return;
+        }
+        DocTagEntry Updated = LinkEntry;
+        ApplyXrefForm(Updated, Form, NewSection);
+        if (Updated == LinkEntry) {
+            return;
+        }
+        QTextDocument* Document = _TextEdit->document();
+        if (!IsBareMarker) {
+            // A wrapped reference: the text is the link's
+            // content, so only the entry changes.
+            ReplaceLinkEntry(Document, Start, End, LinkEntry, Updated);
+            return;
+        }
+        // A bare marker: the visible text is the form, so it
+        // is replaced with the new form's text.
+        QTextCursor AtCursor(Document);
+        AtCursor.setPosition(Start);
+        DocTagStack Stack = StackOf(AtCursor.charFormat());
+        QString NewText =
+            MarkerText(Updated, DisplayNamesForDocument(Document));
+        QTextCursor Cursor(Document);
+        Cursor.beginEditBlock();
+        Cursor.setPosition(Start);
+        Cursor.setPosition(End, QTextCursor::KeepAnchor);
+        Cursor.removeSelectedText();
+        Cursor.insertText(NewText, FormatForMarker(Stack, Updated));
+        Cursor.endEditBlock();
+        PlaceCaretAfterTag(_TextEdit, Cursor.position(),
+                           QStringLiteral("xref"));
+    });
+}
+
+/**
+ * @brief Adds the "<element> options" submenu for an inline reference at the click point.
+ *
+ * Inline elements were the one group the attributes menu did
+ * not cover. A cross-reference, external link, relative
+ * reference, or contact at the click point gains a submenu
+ * named after it ("Cross-Reference options", "External Link
+ * options", "Relative Reference options", "Contact options")
+ * with Xml:base... and Xml:lang... (alphabetical). A contact
+ * gains "Edit contact..." first (Bug 367), opening the
+ * contact's name attributes and address editor. Each
+ * opens a text prompt prefilled with the current value; an
+ * empty value removes the attribute. The attributes live on
+ * the link entry, so they round-trip through the marker's
+ * attributes and the save writes them onto a fresh node.
+ * @param Menu The menu.
+ * @param Pos The click point, in the edit's coordinates.
+ */
+void TextEditor::AddInlineAttributeActions(QMenu* Menu, const QPoint& Pos)
+{
+    if (_Document == nullptr) {
+        return;
+    }
+    QTextCursor At = _TextEdit->cursorForPosition(Pos);
+    int Start, End;
+    QString LinkName;
+    DocTagEntry LinkEntry;
+    QString OptionsLabel;
+    if (LinkRangeAt(_TextEdit->document(), At.position(), Start, End,
+                    LinkName, LinkEntry) &&
+        (LinkName == QLatin1String("xref") ||
+         LinkName == QLatin1String("eref") ||
+         LinkName == QLatin1String("relref"))) {
+        OptionsLabel = LabelFor(LinkName) + QStringLiteral(" options");
+    } else if (StackEntryRangeAt(_TextEdit->document(), At.position(),
+                                  QStringLiteral("contact"), Start, End,
+                                  LinkEntry)) {
+        LinkName = QStringLiteral("contact");
+        OptionsLabel = tr("Contact options");
+    } else {
+        return;
+    }
+    QMenu* OptionsMenu = Menu->addMenu(OptionsLabel);
+    if (LinkName == QLatin1String("contact")) {
+        // Bug 367: the contact editor, first in the submenu, so
+        // all contact editing is in one place. It opens the
+        // "Edit contact" dialog for the contact's name
+        // attributes and its address.
+        QAction* EditAction =
+            OptionsMenu->addAction(tr("Edit contact..."));
+        connect(EditAction, &QAction::triggered, this,
+                [this, Start, End, LinkEntry]() {
+            EditContact(Start, End, LinkEntry);
+        });
+    }
+    // Two attributes, alphabetical: Xml:base, Xml:lang.
+    const QString AttributeNames[] = {QStringLiteral("xml:base"),
+                                      QStringLiteral("xml:lang")};
+    for (const QString& AttributeName : AttributeNames) {
+        QString Label = AttributeName == QLatin1String("xml:base")
+                            ? tr("Xml:base") : tr("Xml:lang");
+        QAction* Action =
+            OptionsMenu->addAction(Label + QStringLiteral("..."));
+        connect(Action, &QAction::triggered, this,
+                [this, Start, End, LinkEntry, AttributeName, Label,
+                 OptionsLabel]() {
+            QString Current =
+                AttributeOf(LinkEntry.Attributes, AttributeName);
+            bool Ok = false;
+            QString Value = QInputDialog::getText(
+                this, OptionsLabel, Label + QStringLiteral(":"),
+                QLineEdit::Normal, Current, &Ok);
+            if (!Ok) {
+                return;
+            }
+            DocTagEntry Updated = LinkEntry;
+            SetTagAttribute(Updated.Attributes, AttributeName,
+                            Value.trimmed());
+            if (Updated == LinkEntry) {
+                return;
+            }
+            ReplaceLinkEntry(_TextEdit->document(), Start, End, LinkEntry,
+                             Updated);
+        });
+    }
+}
+
+void TextEditor::EditContact(int Start, int End, const DocTagEntry& Entry)
+{
+    QTextDocument* Document = _TextEdit->document();
+    if (Document == nullptr || Start < 0 || End <= Start) {
+        return;
+    }
+    ContactAddressValues CurrentAddress =
+        ContactAddressValuesAt(Document, Start, End);
+    QDialog Dialog(this);
+    Dialog.setWindowTitle(tr("Edit contact"));
+    QTabWidget* Tabs = new QTabWidget(&Dialog);
+    // Contact tab: the name attributes, in schema order. The
+    // anchor is first; it goes through the owner, so a cited
+    // rename reloads only after the other changes have synced.
+    QWidget* ContactPage = new QWidget(Tabs);
+    QLineEdit* AnchorEdit = new QLineEdit(ContactPage);
+    AnchorEdit->setText(
+        AttributeOf(Entry.Attributes, QStringLiteral("anchor")));
+    QLineEdit* InitialsEdit = new QLineEdit(ContactPage);
+    InitialsEdit->setText(
+        AttributeOf(Entry.Attributes, QStringLiteral("initials")));
+    QLineEdit* AsciiInitialsEdit = new QLineEdit(ContactPage);
+    AsciiInitialsEdit->setText(AttributeOf(
+        Entry.Attributes, QStringLiteral("asciiInitials")));
+    QLineEdit* SurnameEdit = new QLineEdit(ContactPage);
+    SurnameEdit->setText(
+        AttributeOf(Entry.Attributes, QStringLiteral("surname")));
+    QLineEdit* AsciiSurnameEdit = new QLineEdit(ContactPage);
+    AsciiSurnameEdit->setText(AttributeOf(
+        Entry.Attributes, QStringLiteral("asciiSurname")));
+    QLineEdit* FullnameEdit = new QLineEdit(ContactPage);
+    FullnameEdit->setText(
+        AttributeOf(Entry.Attributes, QStringLiteral("fullname")));
+    QLineEdit* AsciiFullnameEdit = new QLineEdit(ContactPage);
+    AsciiFullnameEdit->setText(AttributeOf(
+        Entry.Attributes, QStringLiteral("asciiFullname")));
+    QFormLayout* ContactLayout = new QFormLayout(ContactPage);
+    ContactLayout->addRow(tr("Anchor:"), AnchorEdit);
+    ContactLayout->addRow(tr("Initials:"), InitialsEdit);
+    ContactLayout->addRow(tr("Ascii initials:"), AsciiInitialsEdit);
+    ContactLayout->addRow(tr("Surname:"), SurnameEdit);
+    ContactLayout->addRow(tr("Ascii surname:"), AsciiSurnameEdit);
+    ContactLayout->addRow(tr("Fullname:"), FullnameEdit);
+    ContactLayout->addRow(tr("Ascii fullname:"), AsciiFullnameEdit);
+    Tabs->addTab(ContactPage, tr("Contact"));
+    // Address tab: the <address> child, in schema order. The
+    // postal and email take one line each; a blank line is
+    // dropped, so empty fields write nothing.
+    QWidget* AddressPage = new QWidget(Tabs);
+    QPlainTextEdit* PostalEdit = new QPlainTextEdit(AddressPage);
+    PostalEdit->setPlainText(
+        CurrentAddress.PostalLines.join(QLatin1Char('\n')));
+    QLineEdit* PhoneEdit = new QLineEdit(AddressPage);
+    PhoneEdit->setText(CurrentAddress.Phone);
+    QLineEdit* FacsimileEdit = new QLineEdit(AddressPage);
+    FacsimileEdit->setText(CurrentAddress.Facsimile);
+    QPlainTextEdit* EmailEdit = new QPlainTextEdit(AddressPage);
+    EmailEdit->setPlainText(
+        CurrentAddress.Emails.join(QLatin1Char('\n')));
+    QLineEdit* UriEdit = new QLineEdit(AddressPage);
+    UriEdit->setText(CurrentAddress.Uri);
+    QFormLayout* AddressLayout = new QFormLayout(AddressPage);
+    AddressLayout->addRow(tr("Postal:"), PostalEdit);
+    AddressLayout->addRow(tr("Phone:"), PhoneEdit);
+    AddressLayout->addRow(tr("Facsimile:"), FacsimileEdit);
+    AddressLayout->addRow(tr("Email:"), EmailEdit);
+    AddressLayout->addRow(tr("Uri:"), UriEdit);
+    Tabs->addTab(AddressPage, tr("Address"));
+    QDialogButtonBox* Buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &Dialog);
+    connect(Buttons, &QDialogButtonBox::accepted, &Dialog,
+            &QDialog::accept);
+    connect(Buttons, &QDialogButtonBox::rejected, &Dialog,
+            &QDialog::reject);
+    QVBoxLayout* Layout = new QVBoxLayout(&Dialog);
+    Layout->addWidget(Tabs);
+    Layout->addWidget(Buttons);
+    if (Dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    // The name attributes first, so the address rewrite below
+    // builds its runs on the entry now in the document.
+    static const char* NameAttributes[] = {
+        "initials", "asciiInitials", "surname", "asciiSurname",
+        "fullname", "asciiFullname",
+    };
+    QLineEdit* NameEdits[] = {
+        InitialsEdit, AsciiInitialsEdit, SurnameEdit, AsciiSurnameEdit,
+        FullnameEdit, AsciiFullnameEdit,
+    };
+    DocTagEntry Updated = Entry;
+    for (int i = 0; i < 6; ++i) {
+        SetTagAttribute(Updated.Attributes,
+                        QString::fromLatin1(NameAttributes[i]),
+                        NameEdits[i]->text().trimmed());
+    }
+    if (Updated != Entry) {
+        ReplaceLinkEntry(Document, Start, End, Entry, Updated);
+    }
+    // The address next: the dialog's lines, trimmed with blanks
+    // dropped, against the current values, so an unchanged
+    // address is left alone.
+    auto CleanLines = [](const QStringList& Lines) {
+        QStringList Cleaned;
+        for (const QString& Line : Lines) {
+            if (!Line.trimmed().isEmpty()) {
+                Cleaned.append(Line.trimmed());
+            }
+        }
+        return Cleaned;
+    };
+    ContactAddressValues NewAddress;
+    NewAddress.PostalLines = CleanLines(
+        PostalEdit->toPlainText().split(QLatin1Char('\n')));
+    NewAddress.Phone = PhoneEdit->text().trimmed();
+    NewAddress.Facsimile = FacsimileEdit->text().trimmed();
+    NewAddress.Emails = CleanLines(
+        EmailEdit->toPlainText().split(QLatin1Char('\n')));
+    NewAddress.Uri = UriEdit->text().trimmed();
+    bool AddressChanged =
+        NewAddress.PostalLines != CleanLines(CurrentAddress.PostalLines) ||
+        NewAddress.Phone != CurrentAddress.Phone.trimmed() ||
+        NewAddress.Facsimile != CurrentAddress.Facsimile.trimmed() ||
+        NewAddress.Emails != CleanLines(CurrentAddress.Emails) ||
+        NewAddress.Uri != CurrentAddress.Uri.trimmed();
+    if (AddressChanged) {
+        ApplyContactAddress(Document, Start, End, Updated, NewAddress);
+    }
+    // The anchor last, through the owner: a duplicate is
+    // refused, a cited delete is refused, and the
+    // cross-references move. The other changes above have
+    // already synced to the model, so a rename reload keeps
+    // them.
+    QString OldAnchor =
+        AttributeOf(Entry.Attributes, QStringLiteral("anchor"));
+    QString NewAnchor = AnchorEdit->text().trimmed();
+    if (OldAnchor != NewAnchor) {
+        emit AnchorChangeRequested(OldAnchor, NewAnchor, Start, false,
+                                   QStringLiteral("contact"));
+    }
 }
 
 void TextEditor::AddEditIrefAction(QMenu* Menu, const QPoint& Pos)
@@ -10814,101 +12775,45 @@ void TextEditor::AddEditIrefAction(QMenu* Menu, const QPoint& Pos)
     });
 }
 
-void TextEditor::AddReferenceActions(QMenu* Menu)
+void TextEditor::AddReferenceSubmenu(QMenu* Menu)
 {
-    if (_Document == nullptr) {
-        return;
-    }
-    QTextCursor Cursor = _TextEdit->textCursor();
-    if (!Cursor.hasSelection()) {
-        return;
-    }
-    // Code, figures, and tables hold literal text only, so no
-    // reference is offered where the cursor touches a sourcecode
-    // block, a figure, or a table: the same rule as the tags.
-    if (TouchesSourceCode(_TextEdit->document(), Cursor) ||
-        TouchesFigure(_TextEdit->document(), Cursor) ||
-        TouchesTable(_TextEdit->document(), Cursor)) {
-        return;
-    }
-    QString Selected = CleanReferenceName(Cursor.selectedText());
-    if (Selected.isEmpty()) {
-        return;
-    }
-    QString RfcAnchor = RfcReferenceAnchor(Selected);
-    QMenu* ReferencesMenu = Menu->addMenu(tr("References"));
-
-    QMenu* NewMenu = ReferencesMenu->addMenu(tr("New"));
-    struct ReferenceListChoice
-    {
-        const char* Name;
-        const char* Label;
-    };
-    static const ReferenceListChoice Choices[] = {
-        {"Normative References", "Normative"},
-        {"Informative References", "Informative"},
-    };
-    for (const ReferenceListChoice& Choice : Choices) {
-        QString ListName = QString::fromLatin1(Choice.Name);
-        QAction* Action = NewMenu->addAction(tr(Choice.Label));
-        connect(Action, &QAction::triggered, this,
-                [this, ListName, Selected, RfcAnchor]() {
-            QString Anchor = RfcAnchor;
-            if (Anchor.isEmpty()) {
-                // Ask for the minimum information, a name,
-                // prefilled from the highlight; the author
-                // completes the details later, in the entry
-                // form. A bracketed key such as [iCal] arrives
-                // with the brackets already off. An RFC number
-                // never prompts: the highlight is the name.
-                bool Ok = false;
-                QString Name = QInputDialog::getText(
-                    this, tr("New Reference"), tr("Reference name:"),
-                    QLineEdit::Normal, Selected, &Ok);
-                if (!Ok) {
-                    return;
-                }
-                Anchor = CleanReferenceName(Name);
-                while (Anchor.isEmpty()) {
-                    Name = QInputDialog::getText(
-                        this, tr("New Reference"),
-                        tr("Reference name (required):"),
-                        QLineEdit::Normal, QString(), &Ok);
-                    if (!Ok) {
-                        return;
-                    }
-                    Anchor = CleanReferenceName(Name);
-                }
+    QMenu* ReferenceMenu = Menu->addMenu(tr("Reference"));
+    QMenu* InternalMenu = ReferenceMenu->addMenu(tr("Internal"));
+    QAction* SectionAction = InternalMenu->addAction(tr("Section..."));
+    connect(SectionAction, &QAction::triggered, this, [this]() {
+        InsertInternalSectionReference();
+    });
+    // Target anchor (Bug 586): the figures and tables, the
+    // non-section internal targets. Sections stay under
+    // Section... above, so they are not listed here twice.
+    // A submenu, one action per target, not the old Internal
+    // dialog: the author picks the target straight from the
+    // menu. Disabled, not absent, when there is nothing to
+    // pick.
+    QVector<DocDocument::InternalTarget> NonSectionTargets;
+    if (_Document != nullptr) {
+        for (const DocDocument::InternalTarget& Target :
+             _Document->InternalTargets()) {
+            if (Target.Kind != QLatin1String("Section")) {
+                NonSectionTargets.append(Target);
             }
-            emit MakeReferenceRequested(NewReferenceAction, nullptr,
-                                        Anchor, ListName);
-        });
-    }
-
-    QAction* InternalAction = ReferencesMenu->addAction(tr("Internal"));
-    connect(InternalAction, &QAction::triggered, this, [this]() {
-        QVector<DocDocument::InternalTarget> Targets =
-            _Document->InternalTargets();
-        if (Targets.isEmpty()) {
-            QMessageBox::information(
-                this, tr("Internal Reference"),
-                tr("This document has no sections, figures, or tables "
-                   "to refer to."));
-            return;
         }
-        QStringList Items;
+    }
+    QMenu* TargetMenu = InternalMenu->addMenu(tr("Target anchor"));
+    TargetMenu->setEnabled(!NonSectionTargets.isEmpty());
+    if (!NonSectionTargets.isEmpty()) {
         QSet<QString> Seen;
-        for (const DocDocument::InternalTarget& Target : Targets) {
-            // A section shows its outline number in front of its
-            // title, as in the outline; figures and tables carry
-            // no number here.
+        for (const DocDocument::InternalTarget& Target :
+             NonSectionTargets) {
+            // A figure or table shows its title and its kind,
+            // as the old Internal list did; figures and tables
+            // carry no outline number. Two targets with the
+            // same title and kind need different strings.
             QString Item = Target.Number.isEmpty()
                 ? Target.Title
                 : Target.Number + QStringLiteral(" ") + Target.Title;
-            Item += QStringLiteral(" (") + Target.Kind + QStringLiteral(")");
-            // QInputDialog returns the picked string, so two
-            // targets with the same title and kind need
-            // different strings.
+            Item += QStringLiteral(" (") + Target.Kind +
+                QStringLiteral(")");
             QString Unique = Item;
             int Suffix = 2;
             while (Seen.contains(Unique)) {
@@ -10916,59 +12821,284 @@ void TextEditor::AddReferenceActions(QMenu* Menu)
                     QString::number(Suffix++);
             }
             Seen.insert(Unique);
-            Items.append(Unique);
-        }
-        bool Ok = false;
-        QString Picked = QInputDialog::getItem(this,
-                                               tr("Internal Reference"),
-                                               tr("Refer to:"), Items, 0,
-                                               false, &Ok);
-        if (!Ok) {
-            return;
-        }
-        int Index = Items.indexOf(Picked);
-        if (Index < 0 || Index >= Targets.size()) {
-            return;
-        }
-        emit MakeReferenceRequested(InternalReferenceAction,
-                                    Targets[Index].Node, QString(),
-                                    QString());
-    });
-
-    QMenu* ExistingMenu = ReferencesMenu->addMenu(tr("Existing"));
-    for (const ReferenceListChoice& Choice : Choices) {
-        QString ListName = QString::fromLatin1(Choice.Name);
-        QMenu* ListMenu = ExistingMenu->addMenu(tr(Choice.Label));
-        xmlNodePtr Group = FindReferenceList(_Document, ListName);
-        if (Group == nullptr) {
-            ListMenu->setEnabled(false);
-            continue;
-        }
-        QVector<QPair<QString, QString>> Entries =
-            ReferenceListEntries(Group, _BibCache);
-        if (Entries.isEmpty()) {
-            ListMenu->setEnabled(false);
-            continue;
-        }
-        for (const QPair<QString, QString>& Entry : Entries) {
-            QAction* Action = ListMenu->addAction(Entry.second);
-            connect(Action, &QAction::triggered, this,
-                    [this, Anchor = Entry.first]() {
-                // No outline rebuild happens on this path, so
-                // the live selection is still the highlight.
-                int Start = -1;
-                int End = -1;
-                SelectedRange(Start, End);
-                XrefForm Form = XrefForm::LinkText;
-                QString Section;
-                if (!PickXrefForm(this, Anchor, SelectedText(), Form,
-                                  Section)) {
-                    return;
-                }
-                InsertXref(Anchor, Section, Form, Start, End);
+            QAction* TargetAction = TargetMenu->addAction(Unique);
+            connect(TargetAction, &QAction::triggered, this,
+                    [this, Target]() {
+                // The same citing path as Section...: the
+                // owner ensures the anchor first, so the
+                // cross-reference always resolves, then asks
+                // the form and inserts the cross-reference.
+                emit MakeReferenceRequested(
+                    InternalSectionXrefAction, Target.Node, QString(),
+                    QString());
             });
         }
     }
+    QMenu* ExternalMenu = ReferenceMenu->addMenu(tr("External"));
+    QVector<DocBibEntry> Entries = BibliographyEntries(_Document, _BibCache);
+    for (const DocBibEntry& Entry : Entries) {
+        QAction* Action = ExternalMenu->addAction(Entry.Label);
+        connect(Action, &QAction::triggered, this, [this, Entry]() {
+            int Start = -1;
+            int End = -1;
+            SelectedRange(Start, End);
+            CiteBibliographyReference(Entry.Anchor, SelectedText(), Start,
+                                      End);
+        });
+    }
+    if (!Entries.isEmpty()) {
+        ExternalMenu->addSeparator();
+    }
+    QAction* AddAction =
+        ExternalMenu->addAction(tr("Add new reference..."));
+    connect(AddAction, &QAction::triggered, this, [this]() {
+        int Start = -1;
+        int End = -1;
+        SelectedRange(Start, End);
+        QString Highlight = SelectedText();
+        int CursorPos = _TextEdit->textCursor().position();
+        QString Anchor;
+        emit AddReferenceRequested(&Anchor);
+        if (Anchor.trimmed().isEmpty()) {
+            // Cancelled adding: back to the list, nothing inserted.
+            return;
+        }
+        // The add flow rebuilds the outline, which refills the
+        // editor and drops the live cursor; put it back where it
+        // was, so a reference with no selection lands there
+        // instead of at the start of the section.
+        QTextCursor Restore(_TextEdit->document());
+        Restore.setPosition(CursorPos);
+        _TextEdit->setTextCursor(Restore);
+        CiteBibliographyReference(Anchor.trimmed(), Highlight, Start, End);
+    });
+    // New reference from selection (Bug 586): the old
+    // References menu's create-and-cite workflow, folded in
+    // here. A new bibliography entry is made from the
+    // highlighted text and cited in one step. Offered only
+    // when text is selected and the cleaned selection is
+    // non-empty, the same gate as the old menu; absent, not
+    // disabled, without a selection.
+    QTextCursor Cursor = _TextEdit->textCursor();
+    if (_Document != nullptr && Cursor.hasSelection() &&
+        !TouchesSourceCode(_TextEdit->document(), Cursor) &&
+        !TouchesFigure(_TextEdit->document(), Cursor) &&
+        !TouchesTable(_TextEdit->document(), Cursor) &&
+        !CleanReferenceName(Cursor.selectedText()).isEmpty()) {
+        QString Selected = CleanReferenceName(Cursor.selectedText());
+        QString RfcAnchor = RfcReferenceAnchor(Selected);
+        QMenu* NewFromSelectionMenu =
+            ExternalMenu->addMenu(tr("New reference from selection"));
+        struct ReferenceListChoice
+        {
+            const char* Name;
+            const char* Label;
+        };
+        static const ReferenceListChoice Choices[] = {
+            {"Normative References", "Normative"},
+            {"Informative References", "Informative"},
+        };
+        for (const ReferenceListChoice& Choice : Choices) {
+            QString ListName = QString::fromLatin1(Choice.Name);
+            QAction* Action =
+                NewFromSelectionMenu->addAction(tr(Choice.Label));
+            connect(Action, &QAction::triggered, this,
+                    [this, ListName, Selected, RfcAnchor]() {
+                QString Anchor = RfcAnchor;
+                if (Anchor.isEmpty()) {
+                    // Ask for the minimum information, a name,
+                    // prefilled from the highlight; the author
+                    // completes the details later, in the entry
+                    // form. A bracketed key such as [iCal] arrives
+                    // with the brackets already off. An RFC number
+                    // never prompts: the highlight is the name.
+                    bool Ok = false;
+                    QString Name = QInputDialog::getText(
+                        this, tr("New Reference"), tr("Reference name:"),
+                        QLineEdit::Normal, Selected, &Ok);
+                    if (!Ok) {
+                        return;
+                    }
+                    Anchor = CleanReferenceName(Name);
+                    while (Anchor.isEmpty()) {
+                        Name = QInputDialog::getText(
+                            this, tr("New Reference"),
+                            tr("Reference name (required):"),
+                            QLineEdit::Normal, QString(), &Ok);
+                        if (!Ok) {
+                            return;
+                        }
+                        Anchor = CleanReferenceName(Name);
+                    }
+                }
+                emit MakeReferenceRequested(NewReferenceAction, nullptr,
+                                            Anchor, ListName);
+            });
+        }
+    }
+    QAction* WebAction = ExternalMenu->addAction(tr("Web address..."));
+    connect(WebAction, &QAction::triggered, this, [this]() {
+        InsertWebAddressReference();
+    });
+}
+
+void TextEditor::InsertInternalSectionReference()
+{
+    if (_Document == nullptr) {
+        return;
+    }
+    QVector<DocDocument::InternalTarget> Sections;
+    for (const DocDocument::InternalTarget& Target :
+         _Document->InternalTargets()) {
+        if (Target.Kind == QLatin1String("Section")) {
+            Sections.append(Target);
+        }
+    }
+    if (Sections.isEmpty()) {
+        QMessageBox::information(
+            this, tr("Internal Reference"),
+            tr("This document has no sections to refer to."));
+        return;
+    }
+    QStringList Items;
+    QSet<QString> Seen;
+    for (const DocDocument::InternalTarget& Target : Sections) {
+        // A section shows its outline number in front of its
+        // title, as in the outline.
+        QString Item = Target.Number.isEmpty()
+            ? Target.Title
+            : Target.Number + QStringLiteral(" ") + Target.Title;
+        // QInputDialog returns the picked string, so two
+        // sections with the same number and title need
+        // different strings.
+        QString Unique = Item;
+        int Suffix = 2;
+        while (Seen.contains(Unique)) {
+            Unique = Item + QStringLiteral(" ") +
+                QString::number(Suffix++);
+        }
+        Seen.insert(Unique);
+        Items.append(Unique);
+    }
+    bool Ok = false;
+    QString Picked = QInputDialog::getItem(this,
+                                           tr("Internal Reference"),
+                                           tr("Section:"), Items, 0,
+                                           false, &Ok);
+    if (!Ok) {
+        return;
+    }
+    int Index = Items.indexOf(Picked);
+    if (Index < 0 || Index >= Sections.size()) {
+        return;
+    }
+    emit MakeReferenceRequested(InternalSectionXrefAction,
+                                Sections[Index].Node, QString(),
+                                QString());
+}
+
+void TextEditor::CiteBibliographyReference(const QString& Anchor,
+                                           const QString& Highlight,
+                                           int SelectionStart,
+                                           int SelectionEnd)
+{
+    // The user picks what to cite, not an element name: the
+    // whole document, or a section or page in it. The choice
+    // writes the right element (xref for the whole document,
+    // relref for a section or page), and the wording on the
+    // second choice is where "a section of another document"
+    // lives.
+    QStringList Choices;
+    Choices.append(tr("The document"));
+    Choices.append(tr("A section or page in the document"));
+    bool Ok = false;
+    QString Picked = QInputDialog::getItem(
+        this, tr("External Reference"),
+        tr("Cite the whole document, or a section or page in it:"),
+        Choices, 0, false, &Ok);
+    if (!Ok) {
+        return;
+    }
+    if (Picked == Choices.at(0)) {
+        // The bracket form is the natural default for a
+        // reference; the form choice still offers the rest.
+        XrefForm Form = XrefForm::Bracket;
+        QString Section;
+        if (!PickXrefForm(this, Anchor, Highlight, Form, Section)) {
+            return;
+        }
+        InsertXref(Anchor, Section, Form, SelectionStart, SelectionEnd);
+        return;
+    }
+    // A relative reference to a section or page in the other
+    // document: the section is REQUIRED by the schema, so an
+    // empty answer is refused, the same way an empty target is.
+    QString Section;
+    while (true) {
+        bool SectionOk = false;
+        Section = QInputDialog::getText(
+            this, tr("External Reference"),
+            tr("Section or page in the document (for example 3.1, "
+               "or 42 for a page):"),
+            QLineEdit::Normal, QString(), &SectionOk);
+        if (!SectionOk) {
+            return;
+        }
+        if (!Section.trimmed().isEmpty()) {
+            break;
+        }
+    }
+    // displayFormat defaults to "of", so it is written only
+    // when the author picks another form. Cancelling the choice
+    // keeps the default.
+    QStringList Formats;
+    Formats.append(QStringLiteral("of"));
+    Formats.append(QStringLiteral("comma"));
+    Formats.append(QStringLiteral("parens"));
+    Formats.append(QStringLiteral("bare"));
+    bool FormatOk = false;
+    QString DisplayFormat = QInputDialog::getItem(
+        this, tr("External Reference"), tr("Display format:"),
+        Formats, 0, false, &FormatOk);
+    if (!FormatOk) {
+        DisplayFormat = QStringLiteral("of");
+    }
+    InsertRelref(Anchor, Section.trimmed(), DisplayFormat,
+                 SelectionStart, SelectionEnd);
+}
+
+void TextEditor::InsertWebAddressReference()
+{
+    QString Target;
+    while (true) {
+        bool Ok = false;
+        Target = QInputDialog::getText(
+            this, tr("External Link"),
+            tr("Web address (for example https://example.com):"),
+            QLineEdit::Normal, QString(), &Ok);
+        if (!Ok) {
+            return;
+        }
+        if (!Target.trimmed().isEmpty()) {
+            break;
+        }
+    }
+    // Brackets default to "none", so they are written only when
+    // the author picks angle. Cancelling the choice keeps the default.
+    QStringList Brackets;
+    Brackets.append(QStringLiteral("none"));
+    Brackets.append(QStringLiteral("angle"));
+    bool Ok = false;
+    QString BracketsValue = QInputDialog::getItem(
+        this, tr("External Link"), tr("Brackets:"), Brackets, 0,
+        false, &Ok);
+    if (!Ok) {
+        BracketsValue = QStringLiteral("none");
+    }
+    int Start = -1;
+    int End = -1;
+    SelectedRange(Start, End);
+    InsertEref(Target.trimmed(), BracketsValue, Start, End);
 }
 
 void TextEditor::AddTagActions(QMenu* Menu)
@@ -10993,20 +13123,24 @@ void TextEditor::AddTagActions(QMenu* Menu)
     bool InFigure = TouchesFigure(_TextEdit->document(), Cursor);
     bool InTable = TouchesTable(_TextEdit->document(), Cursor);
     bool InTableCaption = TouchesTableCaption(_TextEdit->document(), Cursor);
+    bool InContainer = TouchesContainer(_TextEdit->document(), Cursor);
 
     // Bug 524: the block-level inserts (figures, source code,
-    // tables) share one alphabetical list with the tags. They
-    // are added at their alphabetical points in the tag loop
-    // below: Figure before Index Entry, Source code before
-    // Strong, Table before Teletype. A bare ASCII-art insert
-    // is no longer offered: a figure with no caption renders
-    // the same, and the figure is the one way to add ASCII art.
+    // tables, asides, blockquotes) share one alphabetical list
+    // with the tags. They are added at their alphabetical points
+    // in the tag loop below: Aside before BCP 14, Blockquote
+    // before Comment, Figure before Index Entry, Source code
+    // before Strong, Table before Teletype. The Reference entry
+    // is added at the Relative Reference point, between List and
+    // Strong. A bare ASCII-art insert is no longer offered: a
+    // figure with no caption renders the same, and the figure is
+    // the one way to add ASCII art.
     // The enablement matches the old block after the loop:
     // offered wherever the cursor sits, but never where it
-    // already touches a list, a sourcecode block, a figure, or a
-    // table.
+    // already touches a list, a sourcecode block, a figure, a
+    // table, or an aside or blockquote.
     bool CanInsertBlock = ListKinds.isEmpty() && !InSource && !InFigure &&
-                          !InTable;
+                          !InTable && !InContainer;
     auto AddInsertAction = [&](const QString& Label,
                                void (TextEditor::*Slot)()) {
         QAction* Action = Menu->addAction(Label);
@@ -11021,7 +13155,12 @@ void TextEditor::AddTagActions(QMenu* Menu)
         // points. These run before any filtering below, so an
         // insert is added (disabled when it does not apply) even
         // when the tag at this point is skipped.
-        if (Name == QLatin1String("iref")) {
+        if (Name == QLatin1String("bcp14")) {
+            AddInsertAction(tr("Aside"), &TextEditor::InsertAside);
+        } else if (Name == QLatin1String("cref")) {
+            AddInsertAction(tr("Blockquote"),
+                            &TextEditor::InsertBlockquote);
+        } else if (Name == QLatin1String("iref")) {
             AddInsertAction(tr("Figure"), &TextEditor::InsertFigure);
         } else if (Name == QLatin1String("strong")) {
             AddInsertAction(tr("Source code"),
@@ -11053,10 +13192,29 @@ void TextEditor::AddTagActions(QMenu* Menu)
                 QString KindName = QString::fromLatin1(Kind.Kind);
                 QAction* Action = Submenu->addAction(tr(Kind.Label));
                 Action->setEnabled(ListKinds.isEmpty() && !InSource &&
-                                   !InFigure && !InTable);
+                                   !InFigure && !InTable && !InContainer);
                 connect(Action, &QAction::triggered, this, [this, KindName]() {
                     InsertBlockList(KindName);
                 });
+            }
+            continue;
+        }
+        if (Name == QLatin1String("xref") ||
+            Name == QLatin1String("eref") ||
+            Name == QLatin1String("relref")) {
+            // The three reference tags share one menu entry: the
+            // Reference submenu, added once, at the Relative
+            // Reference point, between List and Strong. It is
+            // offered where a cross-reference may be inserted,
+            // and never where the cursor touches sourcecode, a
+            // figure, or a table caption, the same rule as the
+            // tags below. The separate Cross-Reference, Relative
+            // Reference, and External Link inserts are gone, so
+            // there is exactly one place to insert a reference.
+            if (Name == QLatin1String("relref") && !InSource &&
+                !InFigure && !InTableCaption &&
+                CanContain(Parent, QStringLiteral("xref"))) {
+                AddReferenceSubmenu(Menu);
             }
             continue;
         }
@@ -11357,6 +13515,25 @@ static QVector<QPair<QString, QString>> SourceAttributesAt(
     }
     return AttributesFromVariant(
         Block.blockFormat().property(DocSourceProperty));
+}
+
+/**
+ * @brief Returns an aside or blockquote's attributes from a
+ *        block of it (Bugs 360/361).
+ * @param Document The document.
+ * @param Pos A position in the region.
+ * @return The element's attributes, or empty when the position
+ *         is in no container region.
+ */
+static QVector<QPair<QString, QString>> ContainerAttributesAt(
+    QTextDocument* Document, int Pos)
+{
+    QTextBlock Block = Document->findBlock(Pos);
+    if (!IsContainerBlock(Block)) {
+        return QVector<QPair<QString, QString>>();
+    }
+    return AttributesFromVariant(
+        Block.blockFormat().property(DocContainerProperty));
 }
 
 /**
@@ -11723,6 +13900,176 @@ void TextEditor::AddSourceOptionsActions(QMenu* Menu, const QPoint& Pos)
                                        FirstBlockPos);
                 RemoveAttribute(Current, QStringLiteral("type"));
                 ApplySourceAttributes(FirstBlockPos, Current);
+            });
+    // The remaining settable attributes (v3.rng), in
+    // alphabetical order after Type: the base address and the
+    // language. pn is prep-tool assigned and originalSrc is
+    // legacy; neither is offered.
+    AddTextAttributeAction(
+        this, Options, tr("Xml:base"), tr("Source code options"),
+        QStringLiteral("xml:base"),
+        [this, FirstBlockPos]() {
+            return SourceAttributesAt(_TextEdit->document(),
+                                      FirstBlockPos);
+        },
+        [this, FirstBlockPos](
+            const QVector<QPair<QString, QString>>& Attributes) {
+            ApplySourceAttributes(FirstBlockPos, Attributes);
+        });
+    AddTextAttributeAction(
+        this, Options, tr("Xml:lang"), tr("Source code options"),
+        QStringLiteral("xml:lang"),
+        [this, FirstBlockPos]() {
+            return SourceAttributesAt(_TextEdit->document(),
+                                      FirstBlockPos);
+        },
+        [this, FirstBlockPos](
+            const QVector<QPair<QString, QString>>& Attributes) {
+            ApplySourceAttributes(FirstBlockPos, Attributes);
+        });
+    Menu->addSeparator();
+}
+
+/**
+ * @brief Adds the aside or blockquote options submenu when the
+ *        click lands on an option marker (Bugs 360/361).
+ *
+ * The submenu offers the element's settable options, in
+ * alphabetical order: the anchor first, then, for a blockquote,
+ * its cite and quotedFrom, then the base address and the
+ * language. pn is prep-tool assigned and is never offered. A
+ * "Remove aside" or "Remove blockquote" action turns the region
+ * back into plain paragraphs. Nothing is added when the click
+ * is not on a marker.
+ * @param Menu The menu being built.
+ * @param Pos The click position, in viewport coordinates.
+ */
+void TextEditor::AddContainerOptionsActions(QMenu* Menu, const QPoint& Pos)
+{
+    QTextCursor Clicked = _TextEdit->cursorForPosition(Pos);
+    int ClickPos = Clicked.position();
+    QTextDocument* Document = _TextEdit->document();
+    if (!HasOptionMarkerAt(Document, ClickPos) &&
+        !HasOptionMarkerAt(Document, ClickPos - 1)) {
+        return;
+    }
+    // Bug 464 v9: the block comes from the gear itself, not
+    // from the click position, which can land in the block
+    // above at a boundary.
+    QTextBlock Block = GearBlockAt(Document, ClickPos);
+    if (!IsContainerBlock(Block)) {
+        return;
+    }
+    // Walk up to the element's first block: consecutive blocks
+    // with the same kind and group are one element, and the
+    // options belong to the element, not the block clicked.
+    QString Kind = ContainerKindOf(Block);
+    int Group = Block.blockFormat().property(DocContainerGroupProperty).toInt();
+    QTextBlock First = Block;
+    while (true) {
+        QTextBlock Previous = First.previous();
+        if (!Previous.isValid() || !IsContainerBlock(Previous) ||
+            ContainerKindOf(Previous) != Kind ||
+            Previous.blockFormat().property(DocContainerGroupProperty).toInt() !=
+                Group) {
+            break;
+        }
+        First = Previous;
+    }
+    int FirstBlockPos = First.position();
+    QVector<QPair<QString, QString>> Attributes =
+        ContainerAttributesAt(Document, FirstBlockPos);
+    QString MenuTitle = Kind == QLatin1String("aside")
+                            ? tr("Aside options")
+                            : tr("Blockquote options");
+    QMenu* Options = Menu->addMenu(MenuTitle);
+    // Bug 464 v7: the anchor is settable from the gear menu,
+    // so an element without one can gain one. First in the
+    // menu (alphabetical). Prefilled with the current anchor;
+    // empty clears it.
+    QAction* AnchorAction = Options->addAction(tr("Anchor..."));
+    connect(AnchorAction, &QAction::triggered, this,
+            [this, FirstBlockPos, Kind]() {
+                QVector<QPair<QString, QString>> Current =
+                    ContainerAttributesAt(_TextEdit->document(),
+                                          FirstBlockPos);
+                bool Ok = false;
+                QString Value = QInputDialog::getText(
+                    this, Kind == QLatin1String("aside")
+                              ? tr("Aside options")
+                              : tr("Blockquote options"),
+                    tr("Anchor:"), QLineEdit::Normal,
+                    AttributeOf(Current, QStringLiteral("anchor")), &Ok);
+                if (!Ok) {
+                    return;
+                }
+                // Bugs 360/361: the editor asks the owner to
+                // change the anchor. The owner refuses a delete
+                // when the anchor is cited, renames the
+                // cross-references when it changes, and calls
+                // SetContainerAnchor to set it.
+                emit AnchorChangeRequested(
+                    AttributeOf(Current, QStringLiteral("anchor")),
+                    Value.trimmed(), FirstBlockPos, false, Kind);
+            });
+    if (Kind == QLatin1String("blockquote")) {
+        AddTextAttributeAction(
+            this, Options, tr("Cite"), MenuTitle,
+            QStringLiteral("cite"),
+            [this, FirstBlockPos]() {
+                return ContainerAttributesAt(_TextEdit->document(),
+                                             FirstBlockPos);
+            },
+            [this, FirstBlockPos](
+                const QVector<QPair<QString, QString>>& Attributes) {
+                ApplyContainerAttributes(FirstBlockPos, Attributes);
+            });
+        AddTextAttributeAction(
+            this, Options, tr("QuotedFrom"), MenuTitle,
+            QStringLiteral("quotedFrom"),
+            [this, FirstBlockPos]() {
+                return ContainerAttributesAt(_TextEdit->document(),
+                                             FirstBlockPos);
+            },
+            [this, FirstBlockPos](
+                const QVector<QPair<QString, QString>>& Attributes) {
+                ApplyContainerAttributes(FirstBlockPos, Attributes);
+            });
+    }
+    // The remaining settable attributes (v3.rng), in
+    // alphabetical order: the base address and the language.
+    // pn is prep-tool assigned and is never offered.
+    AddTextAttributeAction(
+        this, Options, tr("Xml:base"), MenuTitle,
+        QStringLiteral("xml:base"),
+        [this, FirstBlockPos]() {
+            return ContainerAttributesAt(_TextEdit->document(),
+                                         FirstBlockPos);
+        },
+        [this, FirstBlockPos](
+            const QVector<QPair<QString, QString>>& Attributes) {
+            ApplyContainerAttributes(FirstBlockPos, Attributes);
+        });
+    AddTextAttributeAction(
+        this, Options, tr("Xml:lang"), MenuTitle,
+        QStringLiteral("xml:lang"),
+        [this, FirstBlockPos]() {
+            return ContainerAttributesAt(_TextEdit->document(),
+                                         FirstBlockPos);
+        },
+        [this, FirstBlockPos](
+            const QVector<QPair<QString, QString>>& Attributes) {
+            ApplyContainerAttributes(FirstBlockPos, Attributes);
+        });
+    QAction* RemoveAction = Options->addAction(
+        Kind == QLatin1String("aside") ? tr("Remove aside")
+                                       : tr("Remove blockquote"));
+    connect(RemoveAction, &QAction::triggered, this,
+            [this, FirstBlockPos]() {
+                QTextCursor Cursor(_TextEdit->document());
+                Cursor.setPosition(FirstBlockPos);
+                _TextEdit->setTextCursor(Cursor);
+                RemoveContainer();
             });
     Menu->addSeparator();
 }
@@ -12210,7 +14557,121 @@ void TextEditor::AddListOptionsActions(QMenu* Menu, const QPoint& Pos)
                 });
         AddSpacingActions(Options, Attributes, FirstBlockPos);
     }
+    // The remaining settable attributes (v3.rng), in
+    // alphabetical order after the kind's own options: the base
+    // address and the language. pn is prep-tool assigned. A
+    // deprecated <list> gets none of this: it is skipped
+    // entirely, and its existing menu is left as it stands.
+    if (Kind != QLatin1String("list")) {
+        AddTextAttributeAction(
+            this, Options, tr("Xml:base"), tr("List options"),
+            QStringLiteral("xml:base"),
+            [this, FirstBlockPos]() {
+                return ListAttributesAt(_TextEdit->document(),
+                                        FirstBlockPos);
+            },
+            [this, FirstBlockPos](
+                const QVector<QPair<QString, QString>>& Attributes) {
+                ApplyListAttributes(FirstBlockPos, Attributes);
+            });
+        AddTextAttributeAction(
+            this, Options, tr("Xml:lang"), tr("List options"),
+            QStringLiteral("xml:lang"),
+            [this, FirstBlockPos]() {
+                return ListAttributesAt(_TextEdit->document(),
+                                        FirstBlockPos);
+            },
+            [this, FirstBlockPos](
+                const QVector<QPair<QString, QString>>& Attributes) {
+                ApplyListAttributes(FirstBlockPos, Attributes);
+            });
+    }
     Menu->addSeparator();
+}
+
+void TextEditor::AddListItemOptionsActions(QMenu* Menu, const QPoint& Pos)
+{
+    QTextCursor Clicked = _TextEdit->cursorForPosition(Pos);
+    QTextBlock Block = Clicked.block();
+    if (!IsListBlock(Block)) {
+        return;
+    }
+    // The item under the click, for the dialog prefill and the
+    // anchor change. A <dt> is one block; a <dd> is a run of
+    // definition blocks; an <li> is a head block plus its
+    // continuations. The gear menu cannot do this: its gear is
+    // on the list's first block, so it can only reach the first
+    // item, while a right-click lands on the item itself.
+    QVector<QTextBlock> ItemBlocks = ListItemBlocks(Block);
+    if (ItemBlocks.isEmpty()) {
+        return;
+    }
+    int ItemFirstBlockPos = ItemBlocks.first().position();
+    // The item's settable attributes (v3.rng), in alphabetical
+    // order: the anchor, the base address, and the language. pn
+    // is prep-tool assigned, and derivedCounter on an <li> is
+    // prep-tool derived; neither is offered. The anchor goes
+    // through the owner, so a duplicate is refused, a cited
+    // delete is refused, and the cross-references move; the
+    // other two are set on the item directly.
+    QMenu* Options = Menu->addMenu(tr("Item options"));
+    QAction* AnchorAction = Options->addAction(tr("Anchor..."));
+    connect(AnchorAction, &QAction::triggered, this,
+            [this, ItemFirstBlockPos]() {
+                QTextDocument* Document = _TextEdit->document();
+                QTextBlock ItemBlock =
+                    Document->findBlock(ItemFirstBlockPos);
+                if (!IsListBlock(ItemBlock)) {
+                    return;
+                }
+                QVector<QPair<QString, QString>> Current =
+                    AttributesFromVariant(
+                        ItemBlock.blockFormat().property(
+                            DocListItemProperty));
+                bool Ok = false;
+                QString Value = QInputDialog::getText(
+                    this, tr("Item options"), tr("Anchor:"),
+                    QLineEdit::Normal,
+                    AttributeOf(Current, QStringLiteral("anchor")),
+                    &Ok);
+                if (!Ok) {
+                    return;
+                }
+                // Bug 580: the editor asks the owner to change
+                // the anchor. The owner refuses a delete when
+                // the anchor is cited, renames the
+                // cross-references when it changes, and calls
+                // SetListItemAnchor to set it. PartKind "item"
+                // marks this as a list-item anchor, not the
+                // list's own anchor.
+                emit AnchorChangeRequested(
+                    AttributeOf(Current, QStringLiteral("anchor")),
+                    Value.trimmed(), ItemFirstBlockPos, false,
+                    QStringLiteral("item"));
+            });
+    auto ReadItem = [this, ItemFirstBlockPos]() {
+        QTextDocument* Document = _TextEdit->document();
+        QTextBlock ItemBlock = Document->findBlock(ItemFirstBlockPos);
+        if (!IsListBlock(ItemBlock)) {
+            return QVector<QPair<QString, QString>>();
+        }
+        return AttributesFromVariant(ItemBlock.blockFormat().property(
+            DocListItemProperty));
+    };
+    AddTextAttributeAction(
+        this, Options, tr("Xml:base"), tr("Item options"),
+        QStringLiteral("xml:base"), ReadItem,
+        [this, ItemFirstBlockPos](
+            const QVector<QPair<QString, QString>>& Attributes) {
+            ApplyListItemAttributes(ItemFirstBlockPos, Attributes);
+        });
+    AddTextAttributeAction(
+        this, Options, tr("Xml:lang"), tr("Item options"),
+        QStringLiteral("xml:lang"), ReadItem,
+        [this, ItemFirstBlockPos](
+            const QVector<QPair<QString, QString>>& Attributes) {
+            ApplyListItemAttributes(ItemFirstBlockPos, Attributes);
+        });
 }
 
 void TextEditor::AddTableAlignActions(
@@ -12349,6 +14810,39 @@ void TextEditor::AddTablePartSubmenu(
                     AttributeOf(Current, QStringLiteral("anchor")),
                     Value.trimmed(), FirstBlockPos, false, PartKind);
             });
+    // The part's attributes, re-read when an action fires, and
+    // the matching apply, for the remaining options below.
+    auto ReadPart = [this, FirstBlockPos, PartKind]() {
+        QTextDocument* Document = _TextEdit->document();
+        if (PartKind == QLatin1String("table")) {
+            return TableAttributesAt(Document, FirstBlockPos);
+        }
+        if (PartKind == QLatin1String("thead") ||
+            PartKind == QLatin1String("tbody") ||
+            PartKind == QLatin1String("tfoot")) {
+            return TableSectionAttributesAt(Document, FirstBlockPos,
+                                            PartKind);
+        }
+        if (PartKind == QLatin1String("tr")) {
+            return TableRowAttributesAt(Document, FirstBlockPos);
+        }
+        return TableCellAttributesAt(Document, FirstBlockPos);
+    };
+    auto ApplyPart = [this, FirstBlockPos, PartKind](
+        const QVector<QPair<QString, QString>>& Attributes) {
+        if (PartKind == QLatin1String("table")) {
+            ApplyTableAttributes(FirstBlockPos, Attributes);
+        } else if (PartKind == QLatin1String("thead") ||
+                   PartKind == QLatin1String("tbody") ||
+                   PartKind == QLatin1String("tfoot")) {
+            ApplyTableSectionAttributes(FirstBlockPos, PartKind,
+                                        Attributes);
+        } else if (PartKind == QLatin1String("tr")) {
+            ApplyTableRowAttributes(FirstBlockPos, Attributes);
+        } else {
+            ApplyTableCellAttributes(FirstBlockPos, Attributes);
+        }
+    };
     if (PartKind == QLatin1String("table")) {
         // The table's own options, in alphabetical order after
         // the anchor: Align, then Caption.
@@ -12401,10 +14895,26 @@ void TextEditor::AddTablePartSubmenu(
                 });
     } else if (PartKind == QLatin1String("td") ||
                PartKind == QLatin1String("th")) {
-        // A cell's own option, after the anchor: Align.
+        // A cell's own options, in alphabetical order after the
+        // anchor: Align, then the span counts.
         AddTableAlignActions(Options, Attributes, FirstBlockPos,
                              PartKind);
+        AddTextAttributeAction(this, Options, tr("Colspan"),
+                               MenuTitle, QStringLiteral("colspan"),
+                               ReadPart, ApplyPart);
+        AddTextAttributeAction(this, Options, tr("Rowspan"),
+                               MenuTitle, QStringLiteral("rowspan"),
+                               ReadPart, ApplyPart);
     }
+    // The remaining settable attributes (v3.rng), in
+    // alphabetical order after the part's own options: the base
+    // address and the language. pn is prep-tool assigned.
+    AddTextAttributeAction(this, Options, tr("Xml:base"), MenuTitle,
+                           QStringLiteral("xml:base"), ReadPart,
+                           ApplyPart);
+    AddTextAttributeAction(this, Options, tr("Xml:lang"), MenuTitle,
+                           QStringLiteral("xml:lang"), ReadPart,
+                           ApplyPart);
 }
 
 void TextEditor::AddTableOptionsActions(QMenu* Menu, const QPoint& Pos)
@@ -12603,6 +15113,120 @@ void TextEditor::ApplySourceAttributes(
     _TextEdit->setFocus();
 }
 
+/**
+ * @brief Writes one attribute list onto every block of the
+ *        aside or blockquote starting at a block (Bugs 360/361).
+ *
+ * Attributes the new list does not carry are dropped from the
+ * element, so clearing an option removes its attribute. The
+ * markers are refreshed afterwards, so the gear's hover text
+ * shows the new options.
+ * @param FirstBlockPos The position of the element's first block.
+ * @param Attributes The attribute list to write.
+ */
+void TextEditor::ApplyContainerAttributes(
+    int FirstBlockPos,
+    const QVector<QPair<QString, QString>>& Attributes)
+{
+    QTextDocument* Document = _TextEdit->document();
+    QTextBlock First = Document->findBlock(FirstBlockPos);
+    if (!IsContainerBlock(First)) {
+        return;
+    }
+    QString Kind = ContainerKindOf(First);
+    int Group = First.blockFormat().property(DocContainerGroupProperty).toInt();
+    // Walk up to the element's first block, then collect every
+    // block of the element before restamping any of them:
+    // restamping changes the kind and group the grouping reads.
+    while (true) {
+        QTextBlock Previous = First.previous();
+        if (!Previous.isValid() || !IsContainerBlock(Previous) ||
+            ContainerKindOf(Previous) != Kind ||
+            Previous.blockFormat().property(DocContainerGroupProperty).toInt() !=
+                Group) {
+            break;
+        }
+        First = Previous;
+    }
+    QVector<QTextBlock> Blocks;
+    QTextBlock Block = First;
+    while (Block.isValid() && IsContainerBlock(Block) &&
+           ContainerKindOf(Block) == Kind &&
+           Block.blockFormat().property(DocContainerGroupProperty).toInt() ==
+               Group) {
+        Blocks.append(Block);
+        Block = Block.next();
+    }
+    QTextCursor Cursor(Document);
+    Cursor.beginEditBlock();
+    for (const QTextBlock& Target : Blocks) {
+        Cursor.setPosition(Target.position());
+        SetContainerProperties(Cursor, Kind, Group, Attributes);
+    }
+    UpdateOptionMarkers();
+    Cursor.endEditBlock();
+    _TextEdit->setFocus();
+}
+
+/**
+ * @brief Sets the anchor on one aside or blockquote (Bugs 360/361).
+ * @param FirstBlockPos The region's first block, in the editor.
+ * @param Kind The region kind: "aside" or "blockquote".
+ * @param Anchor The anchor to set, empty to clear it.
+ */
+void TextEditor::SetContainerAnchor(int FirstBlockPos, const QString& Kind,
+                                    const QString& Anchor)
+{
+    // Bugs 360/361: the owner calls this after checking the old
+    // anchor is not cited and updating the cross-references.
+    // An empty anchor clears it.
+    QTextDocument* Document = _TextEdit->document();
+    if (ContainerKindOf(Document->findBlock(FirstBlockPos)) != Kind) {
+        return;
+    }
+    QVector<QPair<QString, QString>> Current =
+        ContainerAttributesAt(Document, FirstBlockPos);
+    QString Trimmed = Anchor.trimmed();
+    if (Trimmed.isEmpty()) {
+        RemoveAttribute(Current, QStringLiteral("anchor"));
+    } else {
+        SetAttribute(Current, QStringLiteral("anchor"), Trimmed);
+    }
+    ApplyContainerAttributes(FirstBlockPos, Current);
+}
+
+/**
+ * @brief Sets one attribute on one aside or blockquote (Bugs 360/361).
+ * @param FirstBlockPos The region's first block, in the editor.
+ * @param Kind The region kind: "aside" or "blockquote".
+ * @param Name The attribute name, e.g. "cite".
+ * @param Value The value to set, empty to clear it.
+ */
+void TextEditor::SetContainerAttribute(int FirstBlockPos, const QString& Kind,
+                                       const QString& Name,
+                                       const QString& Value)
+{
+    // The attribute is written into the element's attributes on
+    // every block of the region, so the read-back picks it up.
+    // An empty value clears it. One edit block, so the change
+    // is a single undo. For the anchor, the owner calls
+    // SetContainerAnchor instead, after checking the old anchor
+    // is not cited and updating the cross-references.
+    QTextDocument* Document = _TextEdit->document();
+    if (ContainerKindOf(Document->findBlock(FirstBlockPos)) != Kind) {
+        return;
+    }
+    QVector<QPair<QString, QString>> Current =
+        ContainerAttributesAt(Document, FirstBlockPos);
+    QString Trimmed = Value.trimmed();
+    if (Trimmed.isEmpty()) {
+        RemoveAttribute(Current, Name);
+    } else {
+        SetAttribute(Current, Name, Trimmed);
+    }
+    ApplyContainerAttributes(FirstBlockPos, Current);
+}
+
 void TextEditor::SetElementAnchor(int FirstBlockPos, bool IsSourceCode,
                                   const QString& Anchor)
 {
@@ -12627,6 +15251,109 @@ void TextEditor::SetElementAnchor(int FirstBlockPos, bool IsSourceCode,
     } else {
         ApplyListAttributes(FirstBlockPos, Current);
     }
+}
+
+/**
+ * @brief Sets the anchor on one list item (<dt>, <dd>, or <li>) (Bug 580).
+ * @param FirstBlockPos The item's first block, in the editor.
+ * @param Anchor The anchor to set, empty to clear it.
+ */
+void TextEditor::SetListItemAnchor(int FirstBlockPos,
+                                   const QString& Anchor)
+{
+    // Bug 580: the owner calls this after checking the old
+    // anchor is not cited and updating the cross-references.
+    // An empty anchor clears it.
+    SetListItemAttribute(FirstBlockPos, QStringLiteral("anchor"), Anchor);
+}
+
+void TextEditor::SetContactAnchor(int ContactPos, const QString& Anchor)
+{
+    // Bug 367: the owner calls this after checking the old
+    // anchor is not cited and updating the cross-references.
+    // An empty anchor clears it. The anchor is written into
+    // the contact's entry attributes over the contact's range,
+    // so the read-back picks it up.
+    QTextDocument* Document = _TextEdit->document();
+    int Start, End;
+    DocTagEntry Entry;
+    if (!StackEntryRangeAt(Document, ContactPos,
+                           QStringLiteral("contact"), Start, End,
+                           Entry)) {
+        return;
+    }
+    DocTagEntry Updated = Entry;
+    SetTagAttribute(Updated.Attributes, QStringLiteral("anchor"),
+                    Anchor.trimmed());
+    if (Updated == Entry) {
+        return;
+    }
+    ReplaceLinkEntry(Document, Start, End, Entry, Updated);
+}
+
+/**
+ * @brief Sets one attribute on one list item (<dt>, <dd>, or <li>).
+ *
+ * The attribute is written into the item's attributes on every
+ * block of the item, so the read-back picks it up from the block
+ * it reads: the head block for a <dt> or <li>, the first
+ * definition block for a <dd>. An empty value clears it. One
+ * edit block, so the change is a single undo. For the anchor,
+ * the owner calls SetListItemAnchor instead, after checking the
+ * old anchor is not cited and updating the cross-references.
+ * @param FirstBlockPos The item's first block, in the editor.
+ * @param Name The attribute name, e.g. "xml:base".
+ * @param Value The value to set, empty to clear it.
+ */
+void TextEditor::SetListItemAttribute(int FirstBlockPos,
+                                      const QString& Name,
+                                      const QString& Value)
+{
+    QTextDocument* Document = _TextEdit->document();
+    QVector<QTextBlock> Blocks =
+        ListItemBlocks(Document->findBlock(FirstBlockPos));
+    if (Blocks.isEmpty()) {
+        return;
+    }
+    QVector<QPair<QString, QString>> Current = AttributesFromVariant(
+        Blocks.first().blockFormat().property(DocListItemProperty));
+    QString Trimmed = Value.trimmed();
+    if (Trimmed.isEmpty()) {
+        RemoveAttribute(Current, Name);
+    } else {
+        SetAttribute(Current, Name, Trimmed);
+    }
+    ApplyListItemAttributes(FirstBlockPos, Current);
+}
+
+/**
+ * @brief Writes an attribute list onto one list item (<dt>, <dd>,
+ *        or <li>).
+ *
+ * The list is stamped onto every block of the item, so the
+ * read-back picks it up from the block it reads: the head block
+ * for a <dt> or <li>, the first definition block for a <dd>.
+ * One edit block, so the change is a single undo.
+ * @param FirstBlockPos The item's first block, in the editor.
+ * @param Attributes The item's attributes, in file order.
+ */
+void TextEditor::ApplyListItemAttributes(
+    int FirstBlockPos,
+    const QVector<QPair<QString, QString>>& Attributes)
+{
+    QTextDocument* Document = _TextEdit->document();
+    QVector<QTextBlock> Blocks =
+        ListItemBlocks(Document->findBlock(FirstBlockPos));
+    if (Blocks.isEmpty()) {
+        return;
+    }
+    QTextCursor Cursor(Document);
+    Cursor.beginEditBlock();
+    for (const QTextBlock& Target : Blocks) {
+        Cursor.setPosition(Target.position());
+        SetListItemAttributes(Cursor, Attributes);
+    }
+    Cursor.endEditBlock();
 }
 
 void TextEditor::RestoreSelection(int Start, int End)
@@ -13058,10 +15785,22 @@ bool TextEditor::PromptForTag(const QString& Name, DocTagEntry& Entry,
     Entry.Attributes.clear();
     if (Name == QLatin1String("xref") || Name == QLatin1String("eref") ||
         Name == QLatin1String("relref")) {
+        // The target prompt says what belongs there: a relative
+        // reference points at a reference in the bibliography,
+        // and an external link wants a web address. A bare
+        // "Target:" gave the author no help.
+        QString TargetLabel = tr("Target:");
+        if (Name == QLatin1String("relref")) {
+            TargetLabel =
+                tr("Target (a reference in the bibliography):");
+        } else if (Name == QLatin1String("eref")) {
+            TargetLabel =
+                tr("Web address (for example https://example.com):");
+        }
         QString Value;
         while (true) {
             bool Ok = false;
-            Value = QInputDialog::getText(this, LabelFor(Name), tr("Target:"),
+            Value = QInputDialog::getText(this, LabelFor(Name), TargetLabel,
                                           QLineEdit::Normal, QString(), &Ok);
             if (!Ok) {
                 return false;
@@ -13072,6 +15811,65 @@ bool TextEditor::PromptForTag(const QString& Name, DocTagEntry& Entry,
         }
         Entry.Attributes.append(
             QPair<QString, QString>(QStringLiteral("target"), Value.trimmed()));
+        if (Name == QLatin1String("relref")) {
+            // Bug 373: a relref's section is REQUIRED by the
+            // schema, so it is asked for here and an empty
+            // answer is refused, the same way an empty target
+            // is. Without it the saved XML is invalid. The
+            // section is a section or page in the other
+            // document, not in this one.
+            QString Section;
+            while (true) {
+                bool Ok = false;
+                Section = QInputDialog::getText(
+                    this, LabelFor(Name),
+                    tr("Section or page in the document (for example 3.1, "
+                       "or 42 for a page):"),
+                    QLineEdit::Normal, QString(), &Ok);
+                if (!Ok) {
+                    return false;
+                }
+                if (!Section.trimmed().isEmpty()) {
+                    break;
+                }
+            }
+            Entry.Attributes.append(
+                QPair<QString, QString>(QStringLiteral("section"),
+                                        Section.trimmed()));
+            // displayFormat defaults to "of", so it is written
+            // only when the author picks another form.
+            // Cancelling the choice keeps the default.
+            QStringList Formats;
+            Formats.append(QStringLiteral("of"));
+            Formats.append(QStringLiteral("comma"));
+            Formats.append(QStringLiteral("parens"));
+            Formats.append(QStringLiteral("bare"));
+            bool Ok = false;
+            QString DisplayFormat = QInputDialog::getItem(
+                this, LabelFor(Name), tr("Display format:"), Formats, 0,
+                false, &Ok);
+            if (Ok && DisplayFormat != QLatin1String("of")) {
+                Entry.Attributes.append(
+                    QPair<QString, QString>(QStringLiteral("displayFormat"),
+                                            DisplayFormat));
+            }
+        } else if (Name == QLatin1String("eref")) {
+            // Bug 370: brackets defaults to "none", so it is
+            // written only when the author picks angle.
+            // Cancelling the choice keeps the default.
+            QStringList Brackets;
+            Brackets.append(QStringLiteral("none"));
+            Brackets.append(QStringLiteral("angle"));
+            bool Ok = false;
+            QString BracketsValue = QInputDialog::getItem(
+                this, LabelFor(Name), tr("Brackets:"), Brackets, 0,
+                false, &Ok);
+            if (Ok && BracketsValue != QLatin1String("none")) {
+                Entry.Attributes.append(
+                    QPair<QString, QString>(QStringLiteral("brackets"),
+                                            BracketsValue));
+            }
+        }
     } else if (Name == QLatin1String("iref")) {
         // Bug 503: the Item is prefilled with the highlighted
         // word (the word being indexed), and the prompts say
@@ -13204,7 +16002,8 @@ QString TextEditor::SelectedText() const
 
 bool TextEditor::PickXrefForm(QWidget* Parent, const QString& Anchor,
                               const QString& Highlight, XrefForm& Form,
-                              QString& Section)
+                              QString& Section, XrefForm InitialForm,
+                              const QString& InitialSection)
 {
     // The forms published RFCs use, with the anchor in each
     // label so the choice is concrete. The forms the spec
@@ -13220,10 +16019,25 @@ bool TextEditor::PickXrefForm(QWidget* Parent, const QString& Anchor,
     Choices.append(tr("Section of: Section <number> of [%1]").arg(Anchor));
     Choices.append(tr("Section bare: Section <number>"));
     Choices.append(tr("Counter: <number>"));
+    // An edit starts the choice at the reference's current
+    // form; an insert starts at Bracket. The choice order
+    // above is Bracket, Link text, Section of, Section bare,
+    // Counter.
+    int Initial = 0;
+    if (InitialForm == XrefForm::LinkText) {
+        Initial = 1;
+    } else if (InitialForm == XrefForm::SectionOf) {
+        Initial = 2;
+    } else if (InitialForm == XrefForm::SectionBare) {
+        Initial = 3;
+    } else if (InitialForm == XrefForm::Counter) {
+        Initial = 4;
+    }
     bool Ok = false;
     QString Picked = QInputDialog::getItem(
         Parent, tr("Cross-reference form"),
-        tr("How should this reference appear?"), Choices, 0, false, &Ok);
+        tr("How should this reference appear?"), Choices, Initial, false,
+        &Ok);
     if (!Ok) {
         return false;
     }
@@ -13243,7 +16057,7 @@ bool TextEditor::PickXrefForm(QWidget* Parent, const QString& Anchor,
         bool SectionOk = false;
         QString Value = QInputDialog::getText(
             Parent, tr("Cross-reference section"),
-            tr("Section number:"), QLineEdit::Normal, QString(),
+            tr("Section number:"), QLineEdit::Normal, InitialSection,
             &SectionOk);
         if (!SectionOk || Value.trimmed().isEmpty()) {
             return false;
@@ -13381,6 +16195,88 @@ void TextEditor::InsertXref(const QString& Anchor, const QString& Section,
     // the text would have without the link: typing after the
     // reference is plain text, not more of the link.
     PlaceCaretAfterTag(_TextEdit, End, QStringLiteral("xref"));
+}
+
+void TextEditor::InsertRelref(const QString& Anchor, const QString& Section,
+                              const QString& DisplayFormat,
+                              int SelectionStart, int SelectionEnd)
+{
+    DocTagEntry Entry;
+    Entry.Name = QStringLiteral("relref");
+    Entry.Attributes.append(
+        QPair<QString, QString>(QStringLiteral("target"), Anchor));
+    Entry.Attributes.append(
+        QPair<QString, QString>(QStringLiteral("section"), Section));
+    if (DisplayFormat != QLatin1String("of")) {
+        Entry.Attributes.append(
+            QPair<QString, QString>(QStringLiteral("displayFormat"),
+                                    DisplayFormat));
+    }
+    QTextDocument* Document = _TextEdit->document();
+    int End = -1;
+    if (SelectionStart >= 0 && SelectionEnd > SelectionStart) {
+        // The highlighted text stays as the relative reference's
+        // content, the same way the tag menu wrapped a selection
+        // in a Relative Reference.
+        ChangeStacks(SelectionStart, SelectionEnd,
+                     QStringLiteral("relref"), &Entry);
+        End = SelectionEnd;
+    } else {
+        // An empty relref (no content): the words stay plain and
+        // the reference follows them as a bare marker. With no
+        // selection it drops at the cursor, as the tag menu did.
+        QTextCursor Cursor = _TextEdit->textCursor();
+        DocTagStack Stack = StackOf(Cursor.charFormat());
+        Cursor.beginEditBlock();
+        Cursor.insertText(
+            MarkerText(Entry, DisplayNamesForDocument(Document)),
+            FormatForMarker(Stack, Entry));
+        Cursor.endEditBlock();
+        End = Cursor.position();
+    }
+    // The caret lands just after the reference, with the format
+    // the text would have without the link: typing after the
+    // reference is plain text, not more of the link.
+    PlaceCaretAfterTag(_TextEdit, End, QStringLiteral("relref"));
+}
+
+void TextEditor::InsertEref(const QString& Target, const QString& Brackets,
+                            int SelectionStart, int SelectionEnd)
+{
+    DocTagEntry Entry;
+    Entry.Name = QStringLiteral("eref");
+    Entry.Attributes.append(
+        QPair<QString, QString>(QStringLiteral("target"), Target));
+    if (Brackets != QLatin1String("none")) {
+        Entry.Attributes.append(
+            QPair<QString, QString>(QStringLiteral("brackets"), Brackets));
+    }
+    QTextDocument* Document = _TextEdit->document();
+    int End = -1;
+    if (SelectionStart >= 0 && SelectionEnd > SelectionStart) {
+        // The highlighted text stays as the external link's
+        // content, the same way the tag menu wrapped a selection
+        // in an External Link.
+        ChangeStacks(SelectionStart, SelectionEnd,
+                     QStringLiteral("eref"), &Entry);
+        End = SelectionEnd;
+    } else {
+        // An empty eref (no content): the words stay plain and
+        // the link follows them as a bare marker. With no
+        // selection it drops at the cursor, as the tag menu did.
+        QTextCursor Cursor = _TextEdit->textCursor();
+        DocTagStack Stack = StackOf(Cursor.charFormat());
+        Cursor.beginEditBlock();
+        Cursor.insertText(
+            MarkerText(Entry, DisplayNamesForDocument(Document)),
+            FormatForMarker(Stack, Entry));
+        Cursor.endEditBlock();
+        End = Cursor.position();
+    }
+    // The caret lands just after the link, with the format the
+    // text would have without the link: typing after the link
+    // is plain text, not more of the link.
+    PlaceCaretAfterTag(_TextEdit, End, QStringLiteral("eref"));
 }
 
 void TextEditor::InsertXrefMarker(const QString& Anchor, int SelectionStart,
@@ -13934,7 +16830,8 @@ void TextEditor::UpdateBlockButtons()
     // table has no stop — removal lives in the right-click
     // menu — so the button is greyed out in one, showing Table.
     _BlocksButton->setEnabled(Touched.isEmpty() && !InTable);
-    _BlocksButton->setChecked(InSource || InFigure || InTable);
+    _BlocksButton->setChecked(InSource || InFigure || InTable ||
+                              TouchesContainer(_TextEdit->document(), Cursor));
     QString Kind;
     if (IsTableBlock(Cursor.block())) {
         Kind = QStringLiteral("table");
@@ -13942,6 +16839,10 @@ void TextEditor::UpdateBlockButtons()
         Kind = FigureKindOf(Cursor.block());
     } else if (InSource) {
         Kind = QStringLiteral("sourcecode");
+    } else if (IsContainerBlock(Cursor.block())) {
+        // Bugs 360/361: the button names the container the
+        // cursor is in, and pressing it removes that container.
+        Kind = ContainerKindOf(Cursor.block());
     } else {
         // Bug 554: the label names only the kind the cursor
         // is in, never the kind last picked from the menu:
@@ -13959,6 +16860,10 @@ void TextEditor::UpdateBlockButtons()
         _BlocksButton->setText(tr("ASCII art"));
     } else if (Kind == QLatin1String("sourcecode")) {
         _BlocksButton->setText(tr("Source code"));
+    } else if (Kind == QLatin1String("aside")) {
+        _BlocksButton->setText(tr("Aside"));
+    } else if (Kind == QLatin1String("blockquote")) {
+        _BlocksButton->setText(tr("Blockquote"));
     } else {
         _BlocksButton->setText(tr("Blocks"));
     }
@@ -14095,6 +17000,168 @@ void TextEditor::RemoveSourceCode()
     At.setPosition(At.position());
     At.setCharFormat(QTextCharFormat());
     _TextEdit->setTextCursor(At);
+    UpdateBlockButtons();
+}
+
+/**
+ * @brief Marks blocks as paragraphs of one aside or blockquote
+ *        region (Bugs 360/361).
+ *
+ * Inline markup is kept: a container holds <t> paragraphs, not
+ * literal text. The new region carries no attributes.
+ * @param Document The document.
+ * @param Touched The blocks to mark.
+ * @param Kind The region kind: "aside" or "blockquote".
+ * @param Group The region's group number.
+ */
+static void MarkBlocksAsContainer(QTextDocument* Document,
+                                  const QVector<QTextBlock>& Touched,
+                                  const QString& Kind, int Group)
+{
+    QVector<QPair<QString, QString>> Attributes;
+    for (const QTextBlock& Block : Touched) {
+        QTextCursor AtBlock(Document);
+        AtBlock.setPosition(Block.position());
+        SetContainerProperties(AtBlock, Kind, Group, Attributes);
+    }
+}
+
+void TextEditor::InsertAside()
+{
+    QTextCursor Cursor = _TextEdit->textCursor();
+    QTextDocument* Document = _TextEdit->document();
+    QVector<QTextBlock> Touched;
+    if (Cursor.hasSelection()) {
+        int Start = Cursor.selectionStart();
+        int End = Cursor.selectionEnd();
+        for (QTextBlock Block = Document->findBlock(Start);
+             Block.isValid() && Block.position() < End;
+             Block = Block.next()) {
+            Touched.append(Block);
+        }
+    } else {
+        Touched.append(Cursor.block());
+    }
+    // Every touched block must be a plain paragraph: no list
+    // item, sourcecode, figure, table, or other container.
+    for (const QTextBlock& Block : Touched) {
+        if (Block.textList() != nullptr || IsSourceCodeBlock(Block) ||
+            IsFigureBlock(Block) ||
+            Block.blockFormat().property(DocTableKindProperty).isValid() ||
+            IsContainerBlock(Block)) {
+            return;
+        }
+    }
+    int Group = NextContainerGroup(Document);
+    Cursor.beginEditBlock();
+    MarkBlocksAsContainer(Document, Touched, QStringLiteral("aside"), Group);
+    UpdateOptionMarkers();
+    Cursor.endEditBlock();
+    UpdateBlockButtons();
+}
+
+void TextEditor::InsertBlockquote()
+{
+    QTextCursor Cursor = _TextEdit->textCursor();
+    QTextDocument* Document = _TextEdit->document();
+    QVector<QTextBlock> Touched;
+    if (Cursor.hasSelection()) {
+        int Start = Cursor.selectionStart();
+        int End = Cursor.selectionEnd();
+        for (QTextBlock Block = Document->findBlock(Start);
+             Block.isValid() && Block.position() < End;
+             Block = Block.next()) {
+            Touched.append(Block);
+        }
+    } else {
+        Touched.append(Cursor.block());
+    }
+    // Every touched block must be a plain paragraph: no list
+    // item, sourcecode, figure, table, or other container.
+    for (const QTextBlock& Block : Touched) {
+        if (Block.textList() != nullptr || IsSourceCodeBlock(Block) ||
+            IsFigureBlock(Block) ||
+            Block.blockFormat().property(DocTableKindProperty).isValid() ||
+            IsContainerBlock(Block)) {
+            return;
+        }
+    }
+    int Group = NextContainerGroup(Document);
+    Cursor.beginEditBlock();
+    MarkBlocksAsContainer(Document, Touched, QStringLiteral("blockquote"),
+                          Group);
+    UpdateOptionMarkers();
+    Cursor.endEditBlock();
+    UpdateBlockButtons();
+}
+
+/**
+ * @brief Turns the touched aside or blockquote regions back into
+ *        plain paragraphs (Bugs 360/361).
+ *
+ * Each touched region's blocks lose the container kind, group,
+ * and attributes, and the indent is reset, so they read back as
+ * plain <t> paragraphs. The region's attributes go with it.
+ */
+void TextEditor::RemoveContainer()
+{
+    QTextCursor Cursor = _TextEdit->textCursor();
+    QTextDocument* Document = _TextEdit->document();
+    Cursor.beginEditBlock();
+    QVector<QTextBlock> Touched;
+    if (Cursor.hasSelection()) {
+        int Start = Cursor.selectionStart();
+        int End = Cursor.selectionEnd();
+        for (QTextBlock Block = Document->findBlock(Start);
+             Block.isValid() && Block.position() < End;
+             Block = Block.next()) {
+            Touched.append(Block);
+        }
+    } else {
+        Touched.append(Cursor.block());
+    }
+    QSet<QString> DoneStarts;
+    for (const QTextBlock& TouchedBlock : Touched) {
+        if (!IsContainerBlock(TouchedBlock)) {
+            continue;
+        }
+        QString Kind = ContainerKindOf(TouchedBlock);
+        int Group = TouchedBlock.blockFormat()
+                        .property(DocContainerGroupProperty)
+                        .toInt();
+        QTextBlock First = TouchedBlock;
+        while (First.previous().isValid() &&
+               IsContainerBlock(First.previous()) &&
+               ContainerKindOf(First.previous()) == Kind &&
+               First.previous().blockFormat()
+                       .property(DocContainerGroupProperty)
+                       .toInt() == Group) {
+            First = First.previous();
+        }
+        QString Key = Kind + QStringLiteral(":") + QString::number(Group);
+        if (DoneStarts.contains(Key)) {
+            continue;
+        }
+        DoneStarts.insert(Key);
+        for (QTextBlock Block = First;
+             Block.isValid() && IsContainerBlock(Block) &&
+             ContainerKindOf(Block) == Kind &&
+             Block.blockFormat().property(DocContainerGroupProperty).toInt() ==
+                 Group;
+             Block = Block.next()) {
+            QTextCursor At(Document);
+            At.setPosition(Block.position());
+            QTextBlockFormat Format = At.blockFormat();
+            Format.setIndent(0);
+            Format.clearProperty(DocContainerKindProperty);
+            Format.clearProperty(DocContainerProperty);
+            Format.clearProperty(DocContainerGroupProperty);
+            Format.setBottomMargin(ParagraphGap(Document));
+            At.setBlockFormat(Format);
+        }
+    }
+    UpdateOptionMarkers();
+    Cursor.endEditBlock();
     UpdateBlockButtons();
 }
 
@@ -14314,6 +17381,14 @@ void TextEditor::OnBlocksButtonClicked()
     if (IsSourceCodeBlock(Cursor.block())) {
         // The cursor sits in code, so the press stops it.
         ToggleSourceCode();
+        return;
+    }
+    if (IsContainerBlock(Cursor.block())) {
+        // Bugs 360/361: the cursor sits in an aside or
+        // blockquote, so the press removes that container.
+        RemoveContainer();
+        UpdateBlockButtons();
+        _TextEdit->setFocus();
         return;
     }
     if (TouchesFigure(Document, Cursor) ||
@@ -15177,22 +18252,169 @@ void TextEditor::SetArtsetAnchor(int FirstBlockPos, const QString& Value)
 }
 
 /**
+ * @brief Sets one attribute of the <figure> element itself.
+ *
+ * Only the figure's editable attributes are accepted here
+ * ("align", "alt", "height", "src", "suppress-title", "title",
+ * "width", "xml:base", "xml:lang"); the anchor goes through the
+ * owner (FigureAnchorChangeRequested), and pn and originalSrc
+ * have no editing UI. An empty value removes the attribute.
+ * With no <figure> node (an artset or artwork on its own)
+ * there is nothing to set. The payload is rewritten into the
+ * region blocks, like SetFigureAnchor, so the model picks it
+ * up on sync-back.
+ * @param FirstBlockPos The figure's first block, in the editor.
+ * @param Name The attribute name.
+ * @param Value The value to set, empty to clear it.
+ */
+void TextEditor::SetFigureAttribute(int FirstBlockPos,
+                                    const QString& Name,
+                                    const QString& Value)
+{
+    static const char* Editable[] = {
+        "align", "alt", "height", "src", "suppress-title", "title",
+        "width", "xml:base", "xml:lang",
+    };
+    bool Allowed = false;
+    for (const char* Each : Editable) {
+        if (Name == QLatin1String(Each)) {
+            Allowed = true;
+            break;
+        }
+    }
+    if (!Allowed) {
+        return;
+    }
+    QTextDocument* Document = _TextEdit->document();
+    QTextBlock Block = Document->findBlock(FirstBlockPos);
+    if (!IsFigureBlock(Block)) {
+        return;
+    }
+    QVector<QTextBlock> Region = FigureRegionBlocks(Block);
+    if (Region.isEmpty()) {
+        return;
+    }
+    xmlNodePtr FigureNode = nullptr;
+    int Visible = 0;
+    if (!FigurePayloadOf(Region.first(), FigureNode, Visible)) {
+        return;
+    }
+    if (!DocDocument::NodeNameEquals(FigureNode, "figure")) {
+        xmlFreeNode(FigureNode);
+        return;
+    }
+    QByteArray NameUtf8 = Name.toUtf8();
+    DocDocument::SetNodeAttribute(FigureNode, NameUtf8.constData(),
+                                  Value);
+    QVariant Payload = FigureToVariant(FigureNode, Visible);
+    xmlFreeNode(FigureNode);
+    QString Kind = FigureKindOf(Region.first());
+    int Group = Region.first().blockFormat()
+                    .property(DocFigureGroupProperty)
+                    .toInt();
+    QTextCursor Cursor(Document);
+    Cursor.beginEditBlock();
+    for (const QTextBlock& RegionBlock : Region) {
+        QString Role = FigureRoleOf(RegionBlock);
+        QTextCursor At(Document);
+        At.setPosition(RegionBlock.position());
+        SetFigureProperties(At, Kind, Group, Role, Payload);
+    }
+    Cursor.endEditBlock();
+}
+
+/**
+ * @brief Sets one attribute of the figure's <artset> element.
+ *
+ * Only the artset's editable attributes are accepted here
+ * ("xml:base", "xml:lang"); the anchor goes through the owner
+ * (ArtsetAnchorChangeRequested), and pn has no editing UI. An
+ * empty value removes the attribute. With no artset there is
+ * nothing to set. The payload is rewritten into the region
+ * blocks, like SetArtsetAnchor, so the model picks it up on
+ * sync-back.
+ * @param FirstBlockPos The figure's first block, in the editor.
+ * @param Name The attribute name.
+ * @param Value The value to set, empty to clear it.
+ */
+void TextEditor::SetArtsetAttribute(int FirstBlockPos,
+                                    const QString& Name,
+                                    const QString& Value)
+{
+    static const char* Editable[] = {
+        "xml:base", "xml:lang",
+    };
+    bool Allowed = false;
+    for (const char* Each : Editable) {
+        if (Name == QLatin1String(Each)) {
+            Allowed = true;
+            break;
+        }
+    }
+    if (!Allowed) {
+        return;
+    }
+    QTextDocument* Document = _TextEdit->document();
+    QTextBlock Block = Document->findBlock(FirstBlockPos);
+    if (!IsFigureBlock(Block)) {
+        return;
+    }
+    QVector<QTextBlock> Region = FigureRegionBlocks(Block);
+    if (Region.isEmpty()) {
+        return;
+    }
+    xmlNodePtr FigureNode = nullptr;
+    int Visible = 0;
+    if (!FigurePayloadOf(Region.first(), FigureNode, Visible)) {
+        return;
+    }
+    xmlNodePtr Artset = nullptr;
+    if (DocDocument::NodeNameEquals(FigureNode, "artset")) {
+        Artset = FigureNode;
+    } else {
+        Artset = DocDocument::ChildElement(FigureNode, "artset");
+    }
+    if (Artset == nullptr) {
+        xmlFreeNode(FigureNode);
+        return;
+    }
+    QByteArray NameUtf8 = Name.toUtf8();
+    DocDocument::SetNodeAttribute(Artset, NameUtf8.constData(), Value);
+    QVariant Payload = FigureToVariant(FigureNode, Visible);
+    xmlFreeNode(FigureNode);
+    QString Kind = FigureKindOf(Region.first());
+    int Group = Region.first().blockFormat()
+                    .property(DocFigureGroupProperty)
+                    .toInt();
+    QTextCursor Cursor(Document);
+    Cursor.beginEditBlock();
+    for (const QTextBlock& RegionBlock : Region) {
+        QString Role = FigureRoleOf(RegionBlock);
+        QTextCursor At(Document);
+        At.setPosition(RegionBlock.position());
+        SetFigureProperties(At, Kind, Group, Role, Payload);
+    }
+    Cursor.endEditBlock();
+}
+
+/**
  * @brief Sets one attribute of the figure's visible artwork
  *        version (Bug 445).
  *
  * Only the editable artwork attributes are accepted here
- * ("anchor", "name", "type", "src", "align", "alt"); pn,
- * originalSrc, width, height, and xml:space have no editing
- * UI. An empty value removes the attribute. The payload is
- * rewritten into the region blocks, like SetFigureAnchor, so
- * the model picks it up on sync-back.
+ * ("anchor", "name", "type", "src", "align", "alt", "height",
+ * "width", "xml:base", "xml:lang", "xml:space"); pn and
+ * originalSrc have no editing UI. An empty value removes the
+ * attribute. The payload is rewritten into the region blocks,
+ * like SetFigureAnchor, so the model picks it up on sync-back.
  */
 void TextEditor::SetArtworkAttribute(int FirstBlockPos,
                                      const QString& Name,
                                      const QString& Value)
 {
     static const char* Editable[] = {
-        "anchor", "name", "type", "src", "align", "alt",
+        "anchor", "name", "type", "src", "align", "alt", "height",
+        "width", "xml:base", "xml:lang", "xml:space",
     };
     bool Allowed = false;
     for (const char* Each : Editable) {
@@ -15257,15 +18479,17 @@ void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
     // block anchors the setters; each action re-reads the
     // payload when it fires, so the dialog is prefilled with
     // the value as it stands then. The options are one
-    // alphabetical list: the artset anchor (when there is an
-    // artset), the visible artwork's align, alt, anchor, name,
-    // src, and type, and the figure anchor (when the kind is
-    // "figure"). Anchors go through the owner, so a duplicate
-    // is refused, a cited delete is refused, and the
-    // cross-references move when one changes; the other
-    // attributes are set on the artwork directly. pn and
-    // originalSrc, the figure's deprecated attributes, and the
-    // artwork's deprecated attributes have no editing UI.
+    // alphabetical list: the artset anchor and the base address
+    // and language (when there is an artset), the visible
+    // artwork's align, alt, anchor, height, name, src, type,
+    // width, and the base address, language, and space, and the
+    // figure's own align, alt, anchor, height, src,
+    // suppress-title, title, width, and the base address and
+    // language (when the kind is "figure"). Anchors go through
+    // the owner, so a duplicate is refused, a cited delete is
+    // refused, and the cross-references move when one changes;
+    // the other attributes are set on their own node directly.
+    // pn and originalSrc have no editing UI.
     QVector<QTextBlock> Region = FigureRegionBlocks(Clicked.block());
     if (Region.isEmpty()) {
         return;
@@ -15338,6 +18562,52 @@ void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
         xmlFreeNode(Node);
         return Value;
     };
+    auto ReadFigure = [this, FirstBlockPos](const QString& Name) {
+        QString Value;
+        QTextBlock Block =
+            _TextEdit->document()->findBlock(FirstBlockPos);
+        if (!IsFigureBlock(Block)) {
+            return Value;
+        }
+        xmlNodePtr Node = nullptr;
+        int Seen = 0;
+        if (!FigurePayloadOf(Block, Node, Seen)) {
+            return Value;
+        }
+        if (DocDocument::NodeNameEquals(Node, "figure")) {
+            QByteArray NameUtf8 = Name.toUtf8();
+            Value = DocDocument::NodeAttribute(Node,
+                                               NameUtf8.constData());
+        }
+        xmlFreeNode(Node);
+        return Value;
+    };
+    auto ReadArtset = [this, FirstBlockPos](const QString& Name) {
+        QString Value;
+        QTextBlock Block =
+            _TextEdit->document()->findBlock(FirstBlockPos);
+        if (!IsFigureBlock(Block)) {
+            return Value;
+        }
+        xmlNodePtr Node = nullptr;
+        int Seen = 0;
+        if (!FigurePayloadOf(Block, Node, Seen)) {
+            return Value;
+        }
+        xmlNodePtr Artset = nullptr;
+        if (DocDocument::NodeNameEquals(Node, "artset")) {
+            Artset = Node;
+        } else {
+            Artset = DocDocument::ChildElement(Node, "artset");
+        }
+        if (Artset != nullptr) {
+            QByteArray NameUtf8 = Name.toUtf8();
+            Value = DocDocument::NodeAttribute(Artset,
+                                               NameUtf8.constData());
+        }
+        xmlFreeNode(Node);
+        return Value;
+    };
     if (HasArtset) {
         QAction* ArtsetAnchorAction =
             Options->addAction(tr("Artset anchor..."));
@@ -15355,6 +18625,26 @@ void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
                     emit ArtsetAnchorChangeRequested(
                         Old, Value.trimmed(), FirstBlockPos, &Accepted);
                 });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Artset xml:base"),
+            tr("Figure options"),
+            [ReadArtset]() {
+                return ReadArtset(QStringLiteral("xml:base"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetArtsetAttribute(FirstBlockPos,
+                                   QStringLiteral("xml:base"), Value);
+            });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Artset xml:lang"),
+            tr("Figure options"),
+            [ReadArtset]() {
+                return ReadArtset(QStringLiteral("xml:lang"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetArtsetAttribute(FirstBlockPos,
+                                   QStringLiteral("xml:lang"), Value);
+            });
     }
     QAction* AlignAction = Options->addAction(tr("Artwork align..."));
     connect(AlignAction, &QAction::triggered, this,
@@ -15408,6 +18698,15 @@ void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
                 emit ArtworkAnchorChangeRequested(
                     Old, Value.trimmed(), FirstBlockPos, &Accepted);
             });
+    AddNodeTextAttributeAction(
+        this, Options, tr("Artwork height"), tr("Figure options"),
+        [ReadArtwork]() {
+            return ReadArtwork(QStringLiteral("height"));
+        },
+        [this, FirstBlockPos](const QString& Value) {
+            SetArtworkAttribute(FirstBlockPos,
+                                QStringLiteral("height"), Value);
+        });
     QAction* NameAction = Options->addAction(tr("Artwork name..."));
     connect(NameAction, &QAction::triggered, this,
             [this, FirstBlockPos, ReadArtwork]() {
@@ -15453,7 +18752,82 @@ void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
                                     QStringLiteral("type"),
                                     Value.trimmed());
             });
+    AddNodeTextAttributeAction(
+        this, Options, tr("Artwork width"), tr("Figure options"),
+        [ReadArtwork]() {
+            return ReadArtwork(QStringLiteral("width"));
+        },
+        [this, FirstBlockPos](const QString& Value) {
+            SetArtworkAttribute(FirstBlockPos,
+                                QStringLiteral("width"), Value);
+        });
+    AddNodeTextAttributeAction(
+        this, Options, tr("Artwork xml:base"), tr("Figure options"),
+        [ReadArtwork]() {
+            return ReadArtwork(QStringLiteral("xml:base"));
+        },
+        [this, FirstBlockPos](const QString& Value) {
+            SetArtworkAttribute(FirstBlockPos,
+                                QStringLiteral("xml:base"), Value);
+        });
+    AddNodeTextAttributeAction(
+        this, Options, tr("Artwork xml:lang"), tr("Figure options"),
+        [ReadArtwork]() {
+            return ReadArtwork(QStringLiteral("xml:lang"));
+        },
+        [this, FirstBlockPos](const QString& Value) {
+            SetArtworkAttribute(FirstBlockPos,
+                                QStringLiteral("xml:lang"), Value);
+        });
+    AddNodeTextAttributeAction(
+        this, Options, tr("Artwork xml:space"), tr("Figure options"),
+        [ReadArtwork]() {
+            return ReadArtwork(QStringLiteral("xml:space"));
+        },
+        [this, FirstBlockPos](const QString& Value) {
+            SetArtworkAttribute(FirstBlockPos,
+                                QStringLiteral("xml:space"), Value);
+        });
     if (Kind == QLatin1String("figure")) {
+        // The figure's own settable attributes (v3.rng), in
+        // alphabetical order: align, alt, anchor, height, src,
+        // suppress-title, title, width, xml:base, xml:lang. pn
+        // is prep-tool assigned and originalSrc is legacy;
+        // neither is offered. The anchor goes through the
+        // owner; the rest are set on the figure node directly.
+        QAction* FigureAlignAction =
+            Options->addAction(tr("Figure align..."));
+        connect(FigureAlignAction, &QAction::triggered, this,
+                [this, FirstBlockPos, ReadFigure]() {
+                    QString Current =
+                        ReadFigure(QStringLiteral("align"));
+                    if (Current.isEmpty()) {
+                        Current = QStringLiteral("left");
+                    }
+                    QStringList Choices;
+                    Choices << QStringLiteral("left")
+                            << QStringLiteral("center")
+                            << QStringLiteral("right");
+                    bool Ok = false;
+                    QString Picked = QInputDialog::getItem(
+                        this, tr("Figure options"),
+                        tr("Figure align:"), Choices,
+                        Choices.indexOf(Current), false, &Ok);
+                    if (!Ok) {
+                        return;
+                    }
+                    SetFigureAttribute(FirstBlockPos,
+                                       QStringLiteral("align"), Picked);
+                });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Figure alt"), tr("Figure options"),
+            [ReadFigure]() {
+                return ReadFigure(QStringLiteral("alt"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetFigureAttribute(FirstBlockPos,
+                                   QStringLiteral("alt"), Value);
+            });
         QAction* FigureAnchorAction =
             Options->addAction(tr("Figure anchor..."));
         connect(FigureAnchorAction, &QAction::triggered, this,
@@ -15471,6 +18845,73 @@ void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
                     emit FigureAnchorChangeRequested(
                         Old, Value.trimmed(), FirstBlockPos, &Accepted);
                 });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Figure height"), tr("Figure options"),
+            [ReadFigure]() {
+                return ReadFigure(QStringLiteral("height"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetFigureAttribute(FirstBlockPos,
+                                   QStringLiteral("height"), Value);
+            });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Figure src"), tr("Figure options"),
+            [ReadFigure]() {
+                return ReadFigure(QStringLiteral("src"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetFigureAttribute(FirstBlockPos,
+                                   QStringLiteral("src"), Value);
+            });
+        QAction* SuppressTitleAction =
+            Options->addAction(tr("Figure suppress-title"));
+        SuppressTitleAction->setCheckable(true);
+        SuppressTitleAction->setChecked(
+            ReadFigure(QStringLiteral("suppress-title")) ==
+            QLatin1String("true"));
+        connect(SuppressTitleAction, &QAction::triggered, this,
+                [this, FirstBlockPos](bool Checked) {
+                    SetFigureAttribute(
+                        FirstBlockPos,
+                        QStringLiteral("suppress-title"),
+                        Checked ? QStringLiteral("true") : QString());
+                });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Figure title"), tr("Figure options"),
+            [ReadFigure]() {
+                return ReadFigure(QStringLiteral("title"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetFigureAttribute(FirstBlockPos,
+                                   QStringLiteral("title"), Value);
+            });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Figure width"), tr("Figure options"),
+            [ReadFigure]() {
+                return ReadFigure(QStringLiteral("width"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetFigureAttribute(FirstBlockPos,
+                                   QStringLiteral("width"), Value);
+            });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Figure xml:base"), tr("Figure options"),
+            [ReadFigure]() {
+                return ReadFigure(QStringLiteral("xml:base"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetFigureAttribute(FirstBlockPos,
+                                   QStringLiteral("xml:base"), Value);
+            });
+        AddNodeTextAttributeAction(
+            this, Options, tr("Figure xml:lang"), tr("Figure options"),
+            [ReadFigure]() {
+                return ReadFigure(QStringLiteral("xml:lang"));
+            },
+            [this, FirstBlockPos](const QString& Value) {
+                SetFigureAttribute(FirstBlockPos,
+                                   QStringLiteral("xml:lang"), Value);
+            });
     }
 }
 

@@ -1309,6 +1309,76 @@ static bool SourceCodeElementConverts(xmlNodePtr Node)
     return true;
 }
 
+/**
+ * @brief Tests whether an <aside> or <blockquote> element converts.
+ *
+ * A container element is modeled only when it holds nothing but
+ * <t> children (and whitespace text): any other block child (a
+ * list, figure, table, sourcecode, or a nested blockquote), and
+ * any comment or processing instruction child, keeps the whole
+ * element preserved. A blockquote in its inline form (bare text
+ * and inline runs directly in the blockquote, with no <t>
+ * wrapper) also stays preserved. Each <t> child must itself
+ * convert, so its runs round-trip through the text pane.
+ * @param Node The <aside> or <blockquote> element.
+ * @param Name The element name: "aside" or "blockquote".
+ * @return False when the element must be kept whole instead.
+ */
+static bool ContainerElementConverts(xmlNodePtr Node, const char* Name)
+{
+    if (!IsElementKind(Node) ||
+        !DocDocument::NodeNameEquals(Node, Name) ||
+        !ElementHasNoNsDecls(Node)) {
+        return false;
+    }
+    // A blockquote holds oneOrMore block children (v3.rng), so
+    // one with no <t> child at all is not converted: converting
+    // it would show one empty block, and the read-back would
+    // drop it as schema-invalid, losing any anchor it carried.
+    // An aside holds zeroOrMore, so an empty one converts and
+    // reads back as an empty aside when it carries attributes.
+    bool HasTChild = false;
+    for (xmlNodePtr Child = Node->children; Child != nullptr;
+         Child = Child->next) {
+        if (IsTextKind(Child) || IsCdataKind(Child)) {
+            if (!DocDocument::IsWhitespaceText(Child)) {
+                return false;
+            }
+            continue;
+        }
+        if (!IsElementKind(Child) ||
+            !DocDocument::NodeNameEquals(Child, "t") ||
+            !TElementConverts(Child)) {
+            return false;
+        }
+        HasTChild = true;
+    }
+    if (!HasTChild && QString::fromUtf8(Name) == QLatin1String("blockquote")) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Tests whether an <aside> element converts.
+ * @param Node The <aside> element.
+ * @return False when the element must be kept whole instead.
+ */
+static bool AsideElementConverts(xmlNodePtr Node)
+{
+    return ContainerElementConverts(Node, "aside");
+}
+
+/**
+ * @brief Tests whether a <blockquote> element converts.
+ * @param Node The <blockquote> element.
+ * @return False when the element must be kept whole instead.
+ */
+static bool BlockquoteElementConverts(xmlNodePtr Node)
+{
+    return ContainerElementConverts(Node, "blockquote");
+}
+
 bool DocDocument::BodyNodeIsEditable(xmlNodePtr Node)
 {
     if (IsCommentKind(Node)) {
@@ -1334,6 +1404,12 @@ bool DocDocument::BodyNodeIsEditable(xmlNodePtr Node)
     }
     if (Name == QLatin1String("sourcecode")) {
         return SourceCodeElementConverts(Node);
+    }
+    if (Name == QLatin1String("aside")) {
+        return AsideElementConverts(Node);
+    }
+    if (Name == QLatin1String("blockquote")) {
+        return BlockquoteElementConverts(Node);
     }
     return false;
 }
@@ -1845,12 +1921,108 @@ void DocDocument::RemoveNode(xmlNodePtr Node)
     UnlinkAndFreeNode(Node);
 }
 
+/**
+ * @brief The href of the predefined XML namespace (Bug 582).
+ *
+ * libxml2 stores xml:base and xml:lang under this namespace,
+ * so the plain xmlGetProp/xmlSetProp/xmlUnsetProp calls do
+ * not match them by their prefixed names.
+ */
+static const char* XmlNamespaceHref =
+    "http://www.w3.org/XML/1998/namespace";
+
+/**
+ * @brief True when a name carries the "xml:" prefix (Bug 582).
+ * @param Name The attribute name; null gives false.
+ * @return True for a non-empty local part after "xml:".
+ */
+static bool IsXmlPrefixedName(const char* Name)
+{
+    return Name != nullptr && Name[0] == 'x' && Name[1] == 'm' &&
+           Name[2] == 'l' && Name[3] == ':' && Name[4] != '\0';
+}
+
+/**
+ * @brief The predefined XML namespace of a node (Bug 582).
+ *
+ * libxml2 keeps the XML namespace predefined, so the lookup
+ * succeeds for a node in a document and for one outside it
+ * (verified with a C probe against the system libxml2).
+ * @param Node The node, borrowed; null gives nullptr.
+ * @return The XML namespace, or nullptr when it cannot be found.
+ */
+static xmlNsPtr XmlNamespaceOf(xmlNodePtr Node)
+{
+    if (Node == nullptr) {
+        return nullptr;
+    }
+    return xmlSearchNsByHref(Node->doc, Node,
+                             reinterpret_cast<const xmlChar*>(XmlNamespaceHref));
+}
+
+/**
+ * @brief Removes an xml: attribute by walking the node's
+ *        attributes (Bug 582).
+ *
+ * The fallback when the XML namespace cannot be found: the
+ * plain xmlUnsetProp does not remove a namespaced attribute
+ * (verified with a C probe), so the attribute is found by
+ * its local name and its namespace href and removed
+ * directly. The namespace lookup succeeds for a node in a
+ * document and for one outside it, so this path is not
+ * expected to run.
+ * @param Node The node, borrowed; null does nothing.
+ * @param LocalName The local part after "xml:".
+ */
+static void RemoveXmlAttribute(xmlNodePtr Node, const char* LocalName)
+{
+    if (Node == nullptr || LocalName == nullptr) {
+        return;
+    }
+    for (xmlAttrPtr Prop = Node->properties; Prop != nullptr;
+         Prop = Prop->next) {
+        if (Prop->name == nullptr || Prop->ns == nullptr ||
+            Prop->ns->href == nullptr) {
+            continue;
+        }
+        if (!xmlStrEqual(Prop->name,
+                         reinterpret_cast<const xmlChar*>(LocalName))) {
+            continue;
+        }
+        if (!xmlStrEqual(Prop->ns->href,
+                         reinterpret_cast<const xmlChar*>(XmlNamespaceHref))) {
+            continue;
+        }
+        xmlRemoveProp(Prop);
+        return;
+    }
+}
+
 QString DocDocument::NodeAttribute(xmlNodePtr Node, const char* Name)
 {
     if (Node == nullptr || Name == nullptr) {
         return QString();
     }
-    xmlChar* Value = xmlGetProp(Node, reinterpret_cast<const xmlChar*>(Name));
+    xmlChar* Value = nullptr;
+    if (IsXmlPrefixedName(Name)) {
+        // Bug 582: xmlGetProp with the prefixed name finds
+        // nothing — the attribute lives under the XML
+        // namespace. Read through the namespace-aware call;
+        // when the namespace cannot be found, the local name
+        // still matches by itself (verified with a C probe).
+        const char* LocalName = Name + 4;
+        xmlNsPtr Namespace = XmlNamespaceOf(Node);
+        if (Namespace != nullptr) {
+            Value = xmlGetNsProp(Node,
+                                 reinterpret_cast<const xmlChar*>(LocalName),
+                                 Namespace->href);
+        } else {
+            Value = xmlGetProp(Node,
+                               reinterpret_cast<const xmlChar*>(LocalName));
+        }
+    } else {
+        Value = xmlGetProp(Node, reinterpret_cast<const xmlChar*>(Name));
+    }
     if (Value == nullptr) {
         return QString();
     }
@@ -1863,6 +2035,37 @@ void DocDocument::SetNodeAttribute(xmlNodePtr Node, const char* Name,
                                   const QString& Value)
 {
     if (Node == nullptr || Name == nullptr) {
+        return;
+    }
+    if (IsXmlPrefixedName(Name)) {
+        // Bug 582: xmlSetProp with the prefixed name sets the
+        // attribute, but xmlUnsetProp with it removes nothing,
+        // so an empty value would leave a stale attribute
+        // behind. Use the namespace-aware calls; when the
+        // namespace cannot be found, set through the prefixed
+        // name (which the probe showed creates the attribute
+        // correctly) and clear by walking the attributes.
+        const char* LocalName = Name + 4;
+        xmlNsPtr Namespace = XmlNamespaceOf(Node);
+        if (Namespace != nullptr) {
+            if (Value.isEmpty()) {
+                xmlUnsetNsProp(Node, Namespace,
+                               reinterpret_cast<const xmlChar*>(LocalName));
+                return;
+            }
+            QByteArray ValueUtf8 = Utf8Bytes(Value);
+            xmlSetNsProp(Node, Namespace,
+                         reinterpret_cast<const xmlChar*>(LocalName),
+                         reinterpret_cast<const xmlChar*>(ValueUtf8.constData()));
+            return;
+        }
+        if (Value.isEmpty()) {
+            RemoveXmlAttribute(Node, LocalName);
+            return;
+        }
+        QByteArray ValueUtf8 = Utf8Bytes(Value);
+        xmlSetProp(Node, reinterpret_cast<const xmlChar*>(Name),
+                   reinterpret_cast<const xmlChar*>(ValueUtf8.constData()));
         return;
     }
     if (Value.isEmpty()) {
@@ -1878,6 +2081,22 @@ bool DocDocument::HasNodeAttribute(xmlNodePtr Node, const char* Name)
 {
     if (Node == nullptr || Name == nullptr) {
         return false;
+    }
+    if (IsXmlPrefixedName(Name)) {
+        // Bug 582: xmlHasProp with the prefixed name finds
+        // nothing, for the same namespace reason as the read.
+        // Check through the namespace-aware call; when the
+        // namespace cannot be found, the local name still
+        // matches by itself (verified with a C probe).
+        const char* LocalName = Name + 4;
+        xmlNsPtr Namespace = XmlNamespaceOf(Node);
+        if (Namespace != nullptr) {
+            return xmlHasNsProp(Node,
+                                reinterpret_cast<const xmlChar*>(LocalName),
+                                Namespace->href) != nullptr;
+        }
+        return xmlHasProp(Node,
+                          reinterpret_cast<const xmlChar*>(LocalName)) != nullptr;
     }
     return xmlHasProp(Node, reinterpret_cast<const xmlChar*>(Name)) != nullptr;
 }
@@ -2140,6 +2359,48 @@ void DocDocument::AddSeriesInfoNode()
 void DocDocument::RemoveSeriesInfoNode(int Index)
 {
     QVector<xmlNodePtr> Nodes = SeriesInfoNodes();
+    if (Index < 0 || Index >= Nodes.size()) {
+        return;
+    }
+    UnlinkAndFreeNode(Nodes.at(Index));
+}
+
+/**
+ * @brief The <link> elements of the document, in file order.
+ * @return The <link> children of <rfc>.
+ */
+QVector<xmlNodePtr> DocDocument::LinkNodes() const
+{
+    return ChildElements(RfcNode(), "link");
+}
+
+/**
+ * @brief Appends an empty <link> to <rfc>, before <front>.
+ *
+ * A <link> goes in <rfc> before <front>: after the last
+ * existing <link>, or at the front of <rfc> when there is
+ * none, which lands it ahead of <front>.
+ */
+void DocDocument::AddLinkNode()
+{
+    xmlNodePtr Rfc = RfcNode();
+    if (Rfc == nullptr) {
+        return;
+    }
+    xmlNodePtr Link = xmlNewNode(nullptr, reinterpret_cast<const xmlChar*>("link"));
+    if (Link == nullptr) {
+        return;
+    }
+    InsertAfterPredecessor(Rfc, Link, { "link" });
+}
+
+/**
+ * @brief Removes one <link> node from <rfc>.
+ * @param Index The node to remove; out of range does nothing.
+ */
+void DocDocument::RemoveLinkNode(int Index)
+{
+    QVector<xmlNodePtr> Nodes = LinkNodes();
     if (Index < 0 || Index >= Nodes.size()) {
         return;
     }
@@ -2609,6 +2870,20 @@ QString DocDocument::ReferenceLabel(xmlNodePtr Entry,
             ? EntryTitle : Label + QStringLiteral(" - ") + EntryTitle;
     }
     return Label;
+}
+
+QString DocDocument::DisplayNameForAnchor(const QString& Anchor) const
+{
+    QString Wanted = Anchor.trimmed();
+    if (Wanted.isEmpty()) {
+        return QString();
+    }
+    for (xmlNodePtr Node : ChildElements(BackNode(), "displayreference")) {
+        if (NodeAttribute(Node, "target").trimmed() == Wanted) {
+            return NodeAttribute(Node, "to").trimmed();
+        }
+    }
+    return QString();
 }
 
 /**
@@ -5436,6 +5711,112 @@ bool DocDocument::HasPreservedContent() const
     // Bug 561: the boolean is derived from the descriptive walk,
     // so the two can never disagree.
     return !PreservedContentDescriptions().isEmpty();
+}
+
+/**
+ * @brief True when an element name is a deprecated xml2rfc element.
+ *
+ * The set is the editor's own legend list (LegendDialog.cpp:
+ * the LegendEntry rows with Deprecated true): facsimile, list,
+ * spanx, vspace, postamble, preamble, c, texttable, ttcol,
+ * format. The v3 schema does not mark deprecation, so the legend
+ * is the source of truth. Bugzilla lists five of these as
+ * [deprecated] tag bugs (344 facsimile, 372 list, 391 postamble,
+ * 392 preamble, 406 format, closed); spanx, vspace, c,
+ * texttable, and ttcol have no [deprecated] tag bug but are
+ * deprecated in the legend and in RFC 7991.
+ * @param Name The element name.
+ * @return True when the name is deprecated.
+ */
+static bool IsDeprecatedElementName(const QString& Name)
+{
+    static const char* DeprecatedNames[] = {
+        "facsimile", "list", "spanx", "vspace", "postamble",
+        "preamble", "c", "texttable", "ttcol", "format"
+    };
+    for (const char* Deprecated : DeprecatedNames) {
+        if (Name == QLatin1String(Deprecated)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief A deprecated-item description, with its file line when known.
+ *
+ * The document is freshly loaded when the Open dialog shows these,
+ * so a node's line is its file line (as for PreservedDescription,
+ * Bug 561).
+ * @param Node The deprecated element.
+ * @param Name The element name.
+ * @return "Line N: <name> in <parent>" when the line is known, else
+ *         "<name> in <parent>".
+ */
+static QString DeprecatedDescription(xmlNodePtr Node, const QString& Name)
+{
+    QString ParentLabel;
+    xmlNodePtr Parent = Node != nullptr ? Node->parent : nullptr;
+    if (Parent != nullptr && IsElementKind(Parent)) {
+        ParentLabel = QStringLiteral(" in <%1>")
+            .arg(TextFromXmlChars(Parent->name));
+    }
+    if (Node != nullptr && Node->line > 0) {
+        return QStringLiteral("Line %1: <%2>%3")
+            .arg(static_cast<int>(Node->line)).arg(Name).arg(ParentLabel);
+    }
+    return QStringLiteral("<%1>%2").arg(Name).arg(ParentLabel);
+}
+
+/**
+ * @brief Collects the deprecated elements under a node, in document order.
+ * @param Node The node to walk, itself and below (borrowed).
+ * @param Descriptions Appended to.
+ */
+static void CollectDeprecatedItems(xmlNodePtr Node, QStringList& Descriptions)
+{
+    if (Node == nullptr) {
+        return;
+    }
+    if (IsElementKind(Node)) {
+        QString Name = TextFromXmlChars(Node->name);
+        if (IsDeprecatedElementName(Name)) {
+            Descriptions.append(DeprecatedDescription(Node, Name));
+        }
+    }
+    for (xmlNodePtr Child = Node->children; Child != nullptr;
+         Child = Child->next) {
+        CollectDeprecatedItems(Child, Descriptions);
+    }
+}
+
+/**
+ * @brief True when the document holds any deprecated element.
+ * @return True when a deprecated element exists anywhere.
+ */
+bool DocDocument::HasDeprecatedItems() const
+{
+    // The boolean is derived from the descriptive walk, so the two
+    // can never disagree (the Bug 561 pattern).
+    return !DeprecatedItemDescriptions().isEmpty();
+}
+
+/**
+ * @brief The deprecated elements in the document, one description per item.
+ * @return The descriptions, in document order; empty when there are
+ *         no deprecated elements.
+ */
+QStringList DocDocument::DeprecatedItemDescriptions() const
+{
+    QStringList Descriptions;
+    // Every deprecated element lives inside <rfc> (the v3 grammar
+    // puts facsimile in <address>, list in <t>, spanx in text,
+    // vspace in sections, postamble/preamble in <figure> or
+    // <texttable>, c/ttcol in <texttable>, texttable in sections,
+    // and format in <reference>), so the walk from the root
+    // covers them all, in document order.
+    CollectDeprecatedItems(RfcNode(), Descriptions);
+    return Descriptions;
 }
 
 /**

@@ -136,7 +136,51 @@ public:
     void EnsureCached(const QStringList& Urls);
 
     /**
+     * @brief The local address for a reference imported from the document.
+     *
+     * An imported reference has no web address to fetch: it lives
+     * in the document, so its cache address is synthetic,
+     * local:<anchor> (for example local:IEEE754). It is never
+     * fetched — EnsureCached and RefreshEntry only fetch http(s) —
+     * and it is recognised by IsLocalUrl.
+     * @param Anchor The reference anchor.
+     * @return The local address, local:<anchor>.
+     */
+    static QString LocalUrlForAnchor(const QString& Anchor);
+
+    /**
+     * @brief True when the address is a local (imported) cache address.
+     * @param Url The address.
+     * @return True when it starts with local:.
+     */
+    static bool IsLocalUrl(const QString& Url);
+
+    /**
+     * @brief Imports a reference from the document into the cache.
+     *
+     * Writes the reference's XML to a cache file named from its
+     * anchor and creates an entry for it, so it shows in the
+     * Bibliography window like a fetched entry. The entry's
+     * address is the local address for the anchor (see
+     * LocalUrlForAnchor). An anchor that is already cached is
+     * refused, not duplicated. The written file is read back and
+     * checked, so an entry is only created when the cache's own
+     * reader can read it. EntriesChanged is emitted on success.
+     * @param Anchor The reference anchor.
+     * @param Title The reference title, used when the file's own
+     * title cannot be read back.
+     * @param XmlText The reference's XML text, the full
+     * <reference> element.
+     * @return True when the entry was imported.
+     */
+    bool ImportReference(const QString& Anchor, const QString& Title,
+                         const QString& XmlText);
+
+    /**
      * @brief Re-fetches one entry, replacing it.
+     *
+     * A local (imported) entry has no web address to fetch again,
+     * so refreshing one is a no-op that records no failure.
      * @param Url The address to refresh.
      */
     void RefreshEntry(const QString& Url);

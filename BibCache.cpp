@@ -165,9 +165,162 @@ void BibCache::EnsureCached(const QStringList& Urls)
     }
 }
 
+QString BibCache::LocalUrlForAnchor(const QString& Anchor)
+{
+    return QStringLiteral("local:") + Anchor.trimmed();
+}
+
+bool BibCache::IsLocalUrl(const QString& Url)
+{
+    return Url.startsWith(QStringLiteral("local:"),
+                          Qt::CaseInsensitive);
+}
+
+bool BibCache::ImportReference(const QString& Anchor, const QString& Title,
+                               const QString& XmlText)
+{
+    QString Wanted = Anchor.trimmed();
+    if (Wanted.isEmpty()) {
+        _LastError = tr("The reference has no anchor to import it by.");
+        return false;
+    }
+    if (XmlText.trimmed().isEmpty()) {
+        _LastError = tr("The reference has no text to import.");
+        return false;
+    }
+    QString Url = LocalUrlForAnchor(Wanted);
+    if (IsCached(Url)) {
+        _LastError = tr("%1 is already in the cache.").arg(Url);
+        return false;
+    }
+    if (!EnsureLocation()) {
+        return false;
+    }
+    // The file name comes from the anchor, with the same collision
+    // rule as CacheFileName: when another entry already owns a file
+    // of that name, a hash of this address is added before the
+    // extension. The anchor is sanitised first — an anchor may
+    // hold a colon, which Windows does not allow in a file name.
+    // CacheFileName is not reused here: it derives the name from
+    // the address path, and a local: address has no .xml in it,
+    // so it would name the file with no extension.
+    QString Safe;
+    for (QChar Ch : Wanted) {
+        if (Ch.isLetterOrNumber() || Ch == QLatin1Char('.') ||
+            Ch == QLatin1Char('-') || Ch == QLatin1Char('_')) {
+            Safe.append(Ch);
+        } else {
+            Safe.append(QLatin1Char('-'));
+        }
+    }
+    if (Safe.isEmpty()) {
+        Safe = QStringLiteral("reference");
+    }
+    QString Base = Safe + QStringLiteral(".xml");
+    for (const BibCacheEntry& Entry : _Entries) {
+        if (Entry.File != Base || Entry.Url == Url) {
+            continue;
+        }
+        QString Stem = Base;
+        QString Suffix;
+        int Dot = Base.lastIndexOf(QLatin1Char('.'));
+        if (Dot > 0) {
+            Stem = Base.left(Dot);
+            Suffix = Base.mid(Dot);
+        }
+        Base = Stem + QStringLiteral("-") +
+            QString::fromLatin1(
+                QCryptographicHash::hash(Url.toUtf8(),
+                                         QCryptographicHash::Sha1)
+                    .toHex().left(8)) +
+            Suffix;
+        break;
+    }
+    if (_FetchingFiles.contains(Base)) {
+        // A download already in flight claimed this name; give
+        // this one a name of its own rather than overwriting it.
+        QString Stem = Base;
+        QString Suffix;
+        int Dot = Base.lastIndexOf(QLatin1Char('.'));
+        if (Dot > 0) {
+            Stem = Base.left(Dot);
+            Suffix = Base.mid(Dot);
+        }
+        Base = Stem + QStringLiteral("-") +
+            QString::fromLatin1(
+                QCryptographicHash::hash(Url.toUtf8(),
+                                         QCryptographicHash::Sha1)
+                    .toHex().left(8)) +
+            Suffix;
+    }
+    QString Path = QDir(_Location).filePath(Base);
+    // The file is a standalone reference document, so it carries
+    // an XML declaration; the cache reader does not need it, but
+    // an editor opening the file does.
+    QByteArray Data = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n").toUtf8() +
+        XmlText.toUtf8();
+    QFile File(Path);
+    bool Written = File.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    if (Written && File.write(Data) != Data.size()) {
+        Written = false;
+    }
+    if (Written) {
+        File.close();
+    }
+    if (!Written) {
+        _LastError = tr("Could not write the cached file.");
+        File.close();
+        File.remove();
+        return false;
+    }
+    // Read it back through the cache's own reader, the way a
+    // download is checked: an entry is only created when the
+    // file parses as a reference carrying this anchor.
+    QString ParsedAnchor;
+    QString ParsedTitle;
+    QStringList ParsedAnchors;
+    if (!ParseReferenceFile(Path, ParsedAnchor, ParsedTitle,
+                            ParsedAnchors) ||
+        ParsedAnchor != Wanted) {
+        _LastError = tr("The imported file is not a reference.");
+        QFile::remove(Path);
+        return false;
+    }
+    BibCacheEntry Entry;
+    Entry.Url = Url;
+    Entry.File = Base;
+    Entry.Anchor = ParsedAnchor;
+    Entry.Title = ParsedTitle.isEmpty() ? Title.trimmed() : ParsedTitle;
+    Entry.Anchors = ParsedAnchors;
+    Entry.Fetched = QDate::currentDate().toString(Qt::ISODate);
+    Entry.Size = QFileInfo(Path).size();
+    _Entries.append(Entry);
+    if (!SaveIndex()) {
+        // The file is written but the index is not: drop the file
+        // rather than leaving an entry the cache cannot see.
+        QFile::remove(Path);
+        _Entries.removeLast();
+        return false;
+    }
+    emit EntriesChanged();
+    return true;
+}
+
 void BibCache::RefreshEntry(const QString& Url)
 {
     _Failed.remove(Url);
+    if (IsLocalUrl(Url)) {
+        // A local (imported) entry has no web address to fetch
+        // again: it is the document's own reference, so there is
+        // nothing to refresh. Record no failure, and answer at
+        // once, queued, the way the no-work path does.
+        if (_Pending == 0) {
+            QMetaObject::invokeMethod(this, [this]() { emit FetchFinished(); },
+                                      Qt::QueuedConnection);
+        }
+        return;
+    }
     QUrl Address(Url);
     if (Address.scheme() != QStringLiteral("http") &&
         Address.scheme() != QStringLiteral("https")) {

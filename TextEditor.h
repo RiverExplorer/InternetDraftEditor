@@ -123,12 +123,16 @@ public:
      *
      * NewReferenceAction creates a reference entry for the anchor
      * in the named list; InternalReferenceAction points the
-     * cross-reference at the given target element.
+     * cross-reference at the given target element;
+     * InternalSectionXrefAction does the same for a section
+     * picked in the Reference menu, then asks which form the
+     * cross-reference takes.
      */
     enum ReferenceAction
     {
         NewReferenceAction = 0,
-        InternalReferenceAction = 1
+        InternalReferenceAction = 1,
+        InternalSectionXrefAction = 2
     };
 
     /**
@@ -167,11 +171,20 @@ public:
      * @param Highlight The highlighted words, or empty.
      * @param Form Set to the picked form.
      * @param Section Set to the section number, for a section form.
+     * @param InitialForm The form to offer first; an edit
+     *        passes the reference's current form so the choice
+     *        starts where it is, while an insert passes the
+     *        default (Bracket).
+     * @param InitialSection The section number to offer first;
+     *        an edit passes the reference's current section,
+     *        while an insert passes an empty string.
      * @return False when the user cancelled.
      */
     static bool PickXrefForm(QWidget* Parent, const QString& Anchor,
                              const QString& Highlight, XrefForm& Form,
-                             QString& Section);
+                             QString& Section,
+                             XrefForm InitialForm = XrefForm::Bracket,
+                             const QString& InitialSection = QString());
 
     /**
      * @brief Edits one inline element's runs in a small pop-up dialog.
@@ -246,6 +259,96 @@ public:
                           const QString& Anchor);
 
     /**
+     * @brief Sets the anchor on one list item (<dt>, <dd>, or <li>) (Bug 580).
+     *
+     * Called by the owner after it has checked the old anchor
+     * is not cited and updated the cross-references. An empty
+     * anchor clears it. The anchor is written into the item's
+     * attributes on every block of the item, so the read-back
+     * picks it up: the head block for a <dt> or <li>, the first
+     * definition block for a <dd>. The change syncs to the model
+     * through the usual TextChanged path.
+     * @param FirstBlockPos The item's first block, in the editor.
+     * @param Anchor The anchor to set, empty to clear it.
+     */
+    void SetListItemAnchor(int FirstBlockPos, const QString& Anchor);
+
+    /**
+     * @brief Sets the anchor on one contact (Bug 367).
+     *
+     * Called by the owner after it has checked the old anchor
+     * is not cited and updated the cross-references. An empty
+     * anchor clears it. The anchor is written into the
+     * contact's entry attributes over the contact's range, so
+     * the read-back picks it up. The change syncs to the model
+     * through the usual TextChanged path.
+     * @param ContactPos A position inside the contact, in the editor.
+     * @param Anchor The anchor to set, empty to clear it.
+     */
+    void SetContactAnchor(int ContactPos, const QString& Anchor);
+
+    /**
+     * @brief Sets the anchor on one aside or blockquote (Bugs 360/361).
+     *
+     * Called by the owner after it has checked the old anchor
+     * is not cited and updated the cross-references. An empty
+     * anchor clears it. The anchor is written into the
+     * element's attributes on every block of the region, so the
+     * read-back picks it up. The change syncs to the model
+     * through the usual TextChanged path.
+     * @param FirstBlockPos The region's first block, in the editor.
+     * @param Kind The region kind: "aside" or "blockquote".
+     * @param Anchor The anchor to set, empty to clear it.
+     */
+    void SetContainerAnchor(int FirstBlockPos, const QString& Kind,
+                            const QString& Anchor);
+
+    /**
+     * @brief Sets one attribute on one aside or blockquote (Bugs 360/361).
+     *
+     * The attribute is written into the element's attributes on
+     * every block of the region, so the read-back picks it up.
+     * An empty value clears it. For the anchor, the owner calls
+     * SetContainerAnchor instead, after checking the old anchor
+     * is not cited and updating the cross-references.
+     * @param FirstBlockPos The region's first block, in the editor.
+     * @param Kind The region kind: "aside" or "blockquote".
+     * @param Name The attribute name, e.g. "cite".
+     * @param Value The value to set, empty to clear it.
+     */
+    void SetContainerAttribute(int FirstBlockPos, const QString& Kind,
+                               const QString& Name, const QString& Value);
+
+    /**
+     * @brief Sets one attribute on one list item (<dt>, <dd>, or <li>).
+     *
+     * The attribute is written into the item's attributes on
+     * every block of the item, so the read-back picks it up. An
+     * empty value clears it. For the anchor, the owner calls
+     * SetListItemAnchor instead, after checking the old anchor
+     * is not cited and updating the cross-references.
+     * @param FirstBlockPos The item's first block, in the editor.
+     * @param Name The attribute name, e.g. "xml:base".
+     * @param Value The value to set, empty to clear it.
+     */
+    void SetListItemAttribute(int FirstBlockPos, const QString& Name,
+                              const QString& Value);
+
+    /**
+     * @brief Writes an attribute list onto one list item (<dt>, <dd>,
+     *        or <li>).
+     *
+     * The list is stamped onto every block of the item, so the
+     * read-back picks it up. One edit block, so the change is a
+     * single undo.
+     * @param FirstBlockPos The item's first block, in the editor.
+     * @param Attributes The item's attributes, in file order.
+     */
+    void ApplyListItemAttributes(
+        int FirstBlockPos,
+        const QVector<QPair<QString, QString>>& Attributes);
+
+    /**
      * @brief Sets the anchor on one part of a table (Bug 448).
      *
      * The owner calls this after checking the old anchor is not
@@ -279,6 +382,24 @@ public:
     void SetFigureAnchor(int FirstBlockPos, const QString& Value);
 
     /**
+     * @brief Sets one attribute of the <figure> element itself.
+     *
+     * Only the figure's editable attributes are accepted
+     * ("align", "alt", "height", "src", "suppress-title",
+     * "title", "width", "xml:base", "xml:lang"); the anchor goes
+     * through the owner (FigureAnchorChangeRequested), and pn
+     * and originalSrc have no editing UI. An empty value removes
+     * the attribute. With no <figure> node there is nothing to
+     * set. The payload is rewritten into the region blocks, like
+     * SetFigureAnchor, so the model picks it up on sync-back.
+     * @param FirstBlockPos The figure's first block, in the editor.
+     * @param Name The attribute name.
+     * @param Value The value to set, empty to clear it.
+     */
+    void SetFigureAttribute(int FirstBlockPos, const QString& Name,
+                            const QString& Value);
+
+    /**
      * @brief Sets the <artset> anchor of the figure at a block
      *        (Bug 445).
      *
@@ -293,15 +414,33 @@ public:
     void SetArtsetAnchor(int FirstBlockPos, const QString& Value);
 
     /**
+     * @brief Sets one attribute of the figure's <artset> element.
+     *
+     * Only the artset's editable attributes are accepted
+     * ("xml:base", "xml:lang"); the anchor goes through the
+     * owner (ArtsetAnchorChangeRequested), and pn has no editing
+     * UI. An empty value removes the attribute. With no artset
+     * there is nothing to set. The payload is rewritten into
+     * the region blocks, like SetArtsetAnchor, so the model
+     * picks it up on sync-back.
+     * @param FirstBlockPos The figure's first block, in the editor.
+     * @param Name The attribute name.
+     * @param Value The value to set, empty to clear it.
+     */
+    void SetArtsetAttribute(int FirstBlockPos, const QString& Name,
+                            const QString& Value);
+
+    /**
      * @brief Sets one attribute of the figure's visible artwork
      *        version (Bug 445).
      *
      * The attribute is one of "anchor", "name", "type", "src",
-     * "align", or "alt" (the editable artwork attributes; pn,
-     * originalSrc, width, height, and xml:space have no editing
-     * UI). An empty value removes the attribute. The payload is
-     * rewritten into the region blocks, like SetFigureAnchor,
-     * so the model picks it up on sync-back.
+     * "align", "alt", "height", "width", "xml:base", "xml:lang",
+     * or "xml:space" (the editable artwork attributes; pn and
+     * originalSrc have no editing UI). An empty value removes
+     * the attribute. The payload is rewritten into the region
+     * blocks, like SetFigureAnchor, so the model picks it up on
+     * sync-back.
      * @param FirstBlockPos The figure's first block, in the editor.
      * @param Name The attribute name.
      * @param Value The value to set, empty to clear it.
@@ -603,15 +742,30 @@ signals:
      * The editor shows the menu, the name prompt, and the internal
      * target picker, but it never writes the document itself. The
      * owner creates the entry or gives the target its anchor, then
-     * calls InsertXrefMarker with the anchor to cite.
-     * @param Action NewReferenceAction or InternalReferenceAction.
-     * @param Target The internal target element, for InternalReferenceAction.
+     * calls InsertXrefMarker with the anchor to cite, or asks the
+     * form and calls InsertXref for an internal section.
+     * @param Action NewReferenceAction, InternalReferenceAction,
+     *        or InternalSectionXrefAction.
+     * @param Target The internal target element, for the internal actions.
      * @param Anchor The reference anchor, for NewReferenceAction.
      * @param ListName The nested list name, for NewReferenceAction.
      */
     void MakeReferenceRequested(int Action, xmlNodePtr Target,
                                 const QString& Anchor,
                                 const QString& ListName);
+
+    /**
+     * @brief Sent when the Reference menu asks to add a bibliography entry.
+     *
+     * The editor shows the menu but never writes the document
+     * itself. The owner asks which list the entry goes in, adds
+     * it there, and opens the entry form for it, then hands the
+     * new anchor back through AnchorOut so the editor can cite
+     * it. AnchorOut is left empty when the user cancels, in
+     * which case nothing is inserted.
+     * @param AnchorOut Set to the new entry's anchor, or left empty.
+     */
+    void AddReferenceRequested(QString* AnchorOut);
 
     /**
      * @brief Sent when the gear menu asks to change an anchor.
@@ -625,8 +779,11 @@ signals:
      * @param FirstBlockPos The first block of the element, in the editor.
      * @param IsSourceCode True for a sourcecode element, false for a list.
      * @param PartKind The table part for a table gear ("table",
-     *        "thead", "tbody", "tfoot", "tr", "td", "th"), empty
-     *        for a sourcecode or list gear (Bug 448).
+     *        "thead", "tbody", "tfoot", "tr", "td", "th"), "item"
+     *        for a list item's anchor (Bug 580), "contact" for a
+     *        contact's anchor (Bug 367, where FirstBlockPos is a
+     *        position inside the contact), empty for a
+     *        sourcecode or list gear (Bug 448).
      */
     void AnchorChangeRequested(const QString& OldAnchor,
                                const QString& NewAnchor,
@@ -778,16 +935,99 @@ private:
     void AddTagActions(QMenu* Menu);
 
     /**
-     * @brief Adds the References submenu to a menu, when text is selected.
+     * @brief Adds the single Reference submenu to a menu.
      *
-     * New makes a reference entry in the picked list, Internal
-     * points at a section, figure, or table in this document,
-     * and Existing cites an entry already in the picked list.
-     * Nothing is added without a selection, without a document,
-     * or where the cursor touches sourcecode, a figure, or a table.
+     * The one place to insert a reference: Internal offers the
+     * document's sections by title and its figures and tables
+     * by title and kind, External offers the bibliography,
+     * adding a new reference, making one from the highlighted
+     * text, and a web address. The caller gates it to where a
+     * reference may be inserted (not sourcecode, a figure, or
+     * a caption, and only where the container holds a
+     * cross-reference).
      * @param Menu The menu being built.
      */
-    void AddReferenceActions(QMenu* Menu);
+    void AddReferenceSubmenu(QMenu* Menu);
+
+    /**
+     * @brief Picks a section and asks the owner to cite it.
+     *
+     * The document's sections in outline order, by title with
+     * the outline number in front, as the outline shows them.
+     * The picked section goes to the owner through
+     * MakeReferenceRequested (InternalSectionXrefAction), which
+     * gives it an anchor when it has none and asks the form.
+     * Nothing is picked without a document, or when the document
+     * has no sections.
+     */
+    void InsertInternalSectionReference();
+
+    /**
+     * @brief Cites a bibliography reference, whole or in part.
+     *
+     * Asks in plain language whether to cite the whole document
+     * or a section or page in it: the whole document inserts a
+     * cross-reference through PickXrefForm and InsertXref, and a
+     * section or page inserts a relative reference to it, asking
+     * for the section or page number (required) and the display
+     * format. The user never picks an element name: the choice
+     * writes the right element.
+     * @param Anchor The bibliography reference's anchor.
+     * @param Highlight The highlighted words, or empty: the live
+     *        selection is gone after the add-reference rebuild,
+     *        so the caller captures it before asking.
+     * @param SelectionStart The first character of the range, or -1.
+     * @param SelectionEnd The character after the range, or -1.
+     */
+    void CiteBibliographyReference(const QString& Anchor,
+                                   const QString& Highlight,
+                                   int SelectionStart, int SelectionEnd);
+
+    /**
+     * @brief Asks for a web address and inserts an external link to it.
+     *
+     * The address is typed, with an example in the label, and an
+     * empty answer is refused; brackets are offered afterwards
+     * (none/angle, default none). A selection is wrapped, and
+     * without one a bare marker drops at the cursor.
+     */
+    void InsertWebAddressReference();
+
+    /**
+     * @brief Inserts a relative reference to a bibliography entry.
+     *
+     * A selection is wrapped in the relative reference, and
+     * without one a bare marker drops at the cursor. The section
+     * is required by the schema, so the caller asks for it and
+     * refuses an empty one; displayFormat is written only when
+     * it is not the default "of". The range is passed in rather
+     * than read from the live cursor: the outline rebuild in the
+     * add-reference flow drops the live selection.
+     * @param Anchor The bibliography reference's anchor.
+     * @param Section The section or page number in that document.
+     * @param DisplayFormat The display format: of, comma, parens, bare.
+     * @param SelectionStart The first character of the range, or -1.
+     * @param SelectionEnd The character after the range, or -1.
+     */
+    void InsertRelref(const QString& Anchor, const QString& Section,
+                      const QString& DisplayFormat,
+                      int SelectionStart, int SelectionEnd);
+
+    /**
+     * @brief Inserts an external link to a web address.
+     *
+     * A selection is wrapped in the external link, and without
+     * one a bare marker drops at the cursor. Brackets are
+     * written only when they are not the default "none". The
+     * range is passed in rather than read from the live cursor,
+     * as InsertRelref does.
+     * @param Target The web address.
+     * @param Brackets The brackets: none or angle.
+     * @param SelectionStart The first character of the range, or -1.
+     * @param SelectionEnd The character after the range, or -1.
+     */
+    void InsertEref(const QString& Target, const QString& Brackets,
+                    int SelectionStart, int SelectionEnd);
 
     /**
      * @brief Adds a Rename action for the reference under the
@@ -803,34 +1043,144 @@ private:
     void AddEditIrefAction(QMenu* Menu, const QPoint& Pos);
 
     /**
+     * @brief Adds an "Edit external link..." action for an eref at the click point (Bug 370).
+     *
+     * Prompts for the target (typed) and brackets (none/angle).
+     * Nothing is added unless the click lands on an eref.
+     * @param Menu The menu being built.
+     * @param Pos The click position, in the text edit's coordinates.
+     */
+    void AddEditErefAction(QMenu* Menu, const QPoint& Pos);
+
+    /**
+     * @brief Adds an "Edit relative reference..." action for a relref at the click point (Bug 373).
+     *
+     * Prompts for the target (typed), section (required),
+     * displayFormat (of/comma/parens/bare), and relative.
+     * Nothing is added unless the click lands on a relref.
+     * @param Menu The menu being built.
+     * @param Pos The click position, in the text edit's coordinates.
+     */
+    void AddEditRelrefAction(QMenu* Menu, const QPoint& Pos);
+
+    /**
+     * @brief Adds an "Edit cross-reference form..." action for an xref at the click point (Bug 381).
+     *
+     * Reuses PickXrefForm to change only the form
+     * (format/sectionFormat/section); the target is left
+     * alone. Nothing is added unless the click lands on an xref.
+     * @param Menu The menu being built.
+     * @param Pos The click position, in the text edit's coordinates.
+     */
+    void AddEditXrefFormAction(QMenu* Menu, const QPoint& Pos);
+
+    /**
+     * @brief Adds the "<element> options" submenu for an inline reference at the click point.
+     *
+     * Inline elements were the one group the attributes menu
+     * did not cover. A cross-reference, external link,
+     * relative reference, or contact at the click point gains
+     * a submenu with Xml:base... and Xml:lang.... A contact
+     * gains "Edit contact..." first (Bug 367), opening the
+     * contact's name attributes and address editor.
+     * @param Menu The menu being built.
+     * @param Pos The click position, in the text edit's coordinates.
+     */
+    void AddInlineAttributeActions(QMenu* Menu, const QPoint& Pos);
+
+    /**
+     * @brief Edits one contact's name attributes and address (Bug 367).
+     *
+     * Opens the "Edit contact" dialog for the contact at the
+     * given range: a Contact tab with the anchor, initials,
+     * asciiInitials, surname, asciiSurname, fullname, and
+     * asciiFullname, and an Address tab with the postal lines,
+     * phone, facsimile, email addresses, and uri. Every field
+     * is prefilled with its current value; empty clears it. The
+     * anchor change goes through AnchorChangeRequested with
+     * PartKind "contact", so the owner refuses a cited delete
+     * and renames cross-references; it is applied last, after
+     * the other changes have synced to the model. xml:base and
+     * xml:lang are not in this dialog: the "Contact options"
+     * submenu already offers them. Nothing is done when the
+     * dialog is cancelled.
+     * @param Start The contact's first position, in the editor.
+     * @param End The contact's end position, in the editor.
+     * @param Entry The contact's entry.
+     */
+    void EditContact(int Start, int End, const DocTagEntry& Entry);
+
+    /**
      * @brief Adds the sourcecode options submenu when the click
      *        lands on an option marker (Bug 420).
      *
-     * The submenu offers the block's options: its name, its
-     * type, its markers switch, and its src. No anchor is
-     * offered: anchors are assigned automatically, never typed.
-     * Nothing is added when the click is not on a marker.
+     * The submenu offers the block's settable options, in
+     * alphabetical order: the anchor, the markers switch, the
+     * name, the src, the type, and the base address and the
+     * language. pn is prep-tool assigned and originalSrc is
+     * legacy; neither is offered. Nothing is added when the
+     * click is not on a marker.
      * @param Menu The menu being built.
      * @param Pos The click position, in viewport coordinates.
      */
     void AddSourceOptionsActions(QMenu* Menu, const QPoint& Pos);
 
     /**
-     * @brief Adds the list options submenu when the click lands
-     *        on an option marker (Bug 464).
+     * @brief Adds the aside or blockquote options submenu when the
+     *        click lands on an option marker (Bugs 360/361).
      *
-     * The submenu offers the list's options: for an inline
-     * <list>, its style, hang indent, and counter; for a <ul>,
-     * its bare and empty switches plus spacing and indent; for
-     * an <ol>, its type, start, group, spacing, and indent;
-     * for a <dl>, its spacing, newline, and indent. No anchor
-     * or pn is offered: anchors are assigned automatically,
-     * never typed, and pn is prep-tool assigned. Nothing is
+     * The submenu offers the element's settable options, in
+     * alphabetical order: the anchor first, then, for a
+     * blockquote, its cite and quotedFrom, then the base address
+     * and the language. pn is prep-tool assigned and is never
+     * offered. A "Remove aside" or "Remove blockquote" action
+     * turns the region back into plain paragraphs. Nothing is
      * added when the click is not on a marker.
      * @param Menu The menu being built.
      * @param Pos The click position, in viewport coordinates.
      */
+    void AddContainerOptionsActions(QMenu* Menu, const QPoint& Pos);
+
+    /**
+     * @brief Adds the list options submenu when the click lands
+     *        on an option marker (Bug 464).
+     *
+     * The submenu offers the list's settable options: the
+     * anchor first, then, for an inline <list>, its style, hang
+     * indent, and counter; for a <ul>, its bare and empty
+     * switches plus spacing and indent; for an <ol>, its type,
+     * start, group, spacing, and indent; for a <dl>, its
+     * spacing, newline, and indent. The base address and the
+     * language are offered last for a <ul>, <ol>, or <dl>. A
+     * deprecated <list> is skipped: its existing menu is left
+     * as it stands. pn is prep-tool assigned and is never
+     * offered. Nothing is added when the click is not on a
+     * marker.
+     * @param Menu The menu being built.
+     * @param Pos The click position, in viewport coordinates.
+     */
     void AddListOptionsActions(QMenu* Menu, const QPoint& Pos);
+
+    /**
+     * @brief Adds the "Item options" submenu when the click lands
+     *        in a list item (Bug 580).
+     *
+     * The submenu offers the item's settable attributes, in
+     * alphabetical order: the anchor, the base address, and the
+     * language. The item under the click is a <dt> (one block),
+     * a <dd> (a run of definition blocks), or an <li> (a head
+     * block plus its continuations). Each prompt is prefilled
+     * with the attribute's current value; empty clears it. The
+     * anchor change goes through AnchorChangeRequested with
+     * PartKind "item", so the owner refuses a cited delete and
+     * renames cross-references. pn is prep-tool assigned, and
+     * derivedCounter on an <li> is prep-tool derived; neither
+     * is offered. Nothing is added when the click is not in a
+     * list item.
+     * @param Menu The menu being built.
+     * @param Pos The click position, in viewport coordinates.
+     */
+    void AddListItemOptionsActions(QMenu* Menu, const QPoint& Pos);
 
     /**
      * @brief Adds the table options submenu when the click lands
@@ -838,22 +1188,37 @@ private:
      *
      * Each part of a table carries its own gear: the table, the
      * head, body, and foot sections, each row, and each cell.
-     * The submenu offers the clicked part's options: the table
-     * offers its anchor, its alignment, and its caption; a
-     * section or a row offers only its anchor; a cell offers its
-     * anchor and its alignment. Nothing is added when the click
-     * is not on a table marker.
+     * The submenu offers the clicked part's settable options:
+     * the table offers its anchor, its alignment, its caption,
+     * and the base address and language; a section or a row
+     * offers its anchor and the base address and language; a
+     * cell offers its anchor, its alignment, its span counts,
+     * and the base address and language. pn is prep-tool
+     * assigned and is never offered. Nothing is added when the
+     * click is not on a table marker.
      * @param Menu The menu being built.
      * @param Pos The click position, in viewport coordinates.
      */
     void AddTableOptionsActions(QMenu* Menu, const QPoint& Pos);
 
     /**
-     * @brief Adds the "Edit figure..." action when the click
-     *        lands on a figure (Bug 504).
+     * @brief Adds the "Edit figure..." action and the "Figure
+     *        options" submenu when the click lands on a figure
+     *        (Bug 504).
      *
-     * The action opens the figures editor on that figure. Nothing
-     * is added when the click is not on a figure.
+     * The action opens the figures editor on that figure. The
+     * submenu offers the figure's settable attributes, in
+     * alphabetical order: the artset anchor and the base address
+     * and language (when there is an artset); the visible
+     * artwork's align, alt, anchor, height, name, src, type,
+     * width, and the base address, language, and space; and,
+     * for a <figure>, the figure's own align, alt, anchor,
+     * height, src, suppress-title, title, width, and the base
+     * address and language. Anchors go through the owner, so a
+     * duplicate is refused, a cited delete is refused, and the
+     * cross-references move when one changes. pn and
+     * originalSrc have no editing UI. Nothing is added when the
+     * click is not on a figure.
      * @param Menu The menu being built.
      * @param Pos The click position, in viewport coordinates.
      */
@@ -864,8 +1229,9 @@ private:
      *        (Bug 448 v2).
      *
      * One submenu per part: its Anchor... action first, then
-     * the part's own options (Align for a table or a cell,
-     * Caption for the table). A combined cell gear calls this
+     * the part's own options (Align and Caption for a table;
+     * Align and the span counts for a cell), then the base
+     * address and the language. A combined cell gear calls this
      * once per part it covers, outer part first.
      * @param Menu The menu being built.
      * @param PartKind The part: "table", "thead", "tbody",
@@ -959,6 +1325,21 @@ private:
      * @param Attributes The attribute list to write.
      */
     void ApplyListAttributes(
+        int FirstBlockPos,
+        const QVector<QPair<QString, QString>>& Attributes);
+
+    /**
+     * @brief Writes one attribute list onto every block of the
+     *        aside or blockquote starting at a block (Bugs 360/361).
+     *
+     * Attributes the new list does not carry are dropped from
+     * the element, so clearing an option removes its
+     * attribute. The markers are refreshed afterwards, so the
+     * gear's hover text shows the new options.
+     * @param FirstBlockPos The position of the element's first block.
+     * @param Attributes The attribute list to write.
+     */
+    void ApplyContainerAttributes(
         int FirstBlockPos,
         const QVector<QPair<QString, QString>>& Attributes);
 
@@ -1095,6 +1476,36 @@ private:
      *        paragraphs, one paragraph per line.
      */
     void RemoveSourceCode();
+
+    /**
+     * @brief Inserts an aside at the cursor (Bug 360).
+     *
+     * The Blocks menu's Aside action: an empty aside is
+     * started, with the cursor in its first paragraph, so the
+     * content is typed first. The new aside carries no
+     * attributes. Nothing happens where the cursor touches a
+     * list, a sourcecode block, a figure, a table, or another
+     * aside or blockquote.
+     */
+    void InsertAside();
+
+    /**
+     * @brief Inserts a blockquote at the cursor (Bug 361).
+     *
+     * The Blocks menu's Blockquote action: an empty blockquote
+     * is started, with the cursor in its first paragraph, so
+     * the content is typed first. The new blockquote carries no
+     * attributes. Nothing happens where the cursor touches a
+     * list, a sourcecode block, a figure, a table, or another
+     * aside or blockquote.
+     */
+    void InsertBlockquote();
+
+    /**
+     * @brief Turns the touched aside or blockquote back into
+     *        plain paragraphs, one paragraph per child <t>.
+     */
+    void RemoveContainer();
 
     /**
      * @brief Inserts an XML comment at the cursor.
