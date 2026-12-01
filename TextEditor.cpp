@@ -312,6 +312,23 @@ const int DocContainerProperty = QTextFormat::UserProperty + 22;
 const int DocContainerGroupProperty = QTextFormat::UserProperty + 23;
 
 /**
+ * @brief Block-format property holding a paragraph's own <t> attributes.
+ *
+ * The value is the <t> element's attributes in file order, as a
+ * variant list of name/value pairs (AttributesToVariant), the
+ * same storage a list item uses for its own attributes
+ * (DocListItemProperty). A plain paragraph block carries the
+ * attributes its <t> element had when the document was loaded,
+ * so the read-back writes them back onto the rebuilt element;
+ * a block whose <t> had none carries no property. The property
+ * is set by SetTAttribute and stamped on load by
+ * InsertNodeRuns, and cleared whenever the block stops being a
+ * plain paragraph or splits into a new one, so the attributes
+ * never leak onto another paragraph.
+ */
+const int DocTProperty = QTextFormat::UserProperty + 24;
+
+/**
  * @brief True when a block is one line of a sourcecode element.
  * @param Block The block.
  * @return True when the block carries the source kind.
@@ -2015,10 +2032,13 @@ static QString MarkerTooltip(const DocTagEntry& Marker)
  * plus its blank-line count, and an Index Entry as its item
  * text, so the item can be read (and edited) in place. A bare
  * cross-reference shows its rendered form, so the editor reads
- * the way the published RFC does. Any other marker shows a
- * placeholder glyph, so the marker still has a character to
- * stand on: an Index Entry with no item, and every element
- * with no text of its own (Bug 440).
+ * the way the published RFC does, and a bare relative reference
+ * or external link does the same (Bug 593): a relref shows its
+ * section in the target document, an eref shows its web
+ * address. Any other marker shows a placeholder glyph, so the
+ * marker still has a character to stand on: an Index Entry
+ * with no item, and every element with no text of its own
+ * (Bug 440).
  * @param Marker The marker entry.
  * @param DisplayNames The anchor-to-display-name map, used for
  *        a bare cross-reference (Bug 405).
@@ -2076,6 +2096,72 @@ static QString XrefMarkerText(const DocTagEntry& Marker,
     return QStringLiteral("[") + Shown + QStringLiteral("]");
 }
 
+/**
+ * @brief The text a bare relative reference shows in the editor.
+ *
+ * A relref points at a section of another document, so the
+ * marker shows the section in the target document, in the
+ * form the published RFC uses for the relref's displayFormat
+ * (Bug 593): "of" (or no displayFormat, the default) shows
+ * "Section 4.1 of [RFC8940]", "comma" shows "[RFC8940],
+ * Section 4.1", "parens" shows "[RFC8940] (Section 4.1)",
+ * and "bare" shows "Section 4.1". The target is the raw
+ * anchor in brackets, the way a section cross-reference
+ * shows it. A relref with no target or no section keeps the
+ * placeholder glyph.
+ * @param Marker The relative reference entry.
+ * @return The display text, or the placeholder glyph.
+ */
+static QString RelrefMarkerText(const DocTagEntry& Marker)
+{
+    QString Target =
+        AttributeOf(Marker.Attributes, QStringLiteral("target"));
+    QString Section =
+        AttributeOf(Marker.Attributes, QStringLiteral("section"));
+    if (Target.isEmpty() || Section.isEmpty()) {
+        return QString(EmptyItemGlyph);
+    }
+    QString DisplayFormat = AttributeOf(
+        Marker.Attributes, QStringLiteral("displayFormat"));
+    if (DisplayFormat == QLatin1String("comma")) {
+        return QStringLiteral("[") + Target +
+            QStringLiteral("], Section ") + Section;
+    }
+    if (DisplayFormat == QLatin1String("parens")) {
+        return QStringLiteral("[") + Target +
+            QStringLiteral("] (Section ") + Section +
+            QStringLiteral(")");
+    }
+    if (DisplayFormat == QLatin1String("bare")) {
+        return QStringLiteral("Section ") + Section;
+    }
+    return QStringLiteral("Section ") + Section +
+        QStringLiteral(" of [") + Target + QStringLiteral("]");
+}
+
+/**
+ * @brief The text a bare external link shows in the editor.
+ *
+ * An eref shows its web address (Bug 593): the target
+ * itself, or in angle brackets when brackets is "angle".
+ * An eref with no target keeps the placeholder glyph.
+ * @param Marker The external link entry.
+ * @return The display text, or the placeholder glyph.
+ */
+static QString ErefMarkerText(const DocTagEntry& Marker)
+{
+    QString Target =
+        AttributeOf(Marker.Attributes, QStringLiteral("target"));
+    if (Target.isEmpty()) {
+        return QString(EmptyItemGlyph);
+    }
+    if (AttributeOf(Marker.Attributes, QStringLiteral("brackets")) ==
+        QLatin1String("angle")) {
+        return QStringLiteral("<") + Target + QStringLiteral(">");
+    }
+    return Target;
+}
+
 static QString MarkerText(const DocTagEntry& Marker,
                           const QVariantMap& DisplayNames)
 {
@@ -2091,6 +2177,12 @@ static QString MarkerText(const DocTagEntry& Marker,
     }
     if (Marker.Name == QLatin1String("xref")) {
         return XrefMarkerText(Marker, DisplayNames);
+    }
+    if (Marker.Name == QLatin1String("relref")) {
+        return RelrefMarkerText(Marker);
+    }
+    if (Marker.Name == QLatin1String("eref")) {
+        return ErefMarkerText(Marker);
     }
     if (Marker.Name == QLatin1String("iref")) {
         // Bug 503: an index entry's marker shows only a glyph,
@@ -2622,15 +2714,21 @@ static void BuildNodeRuns(const QVector<DocEvent>& Events, int& Pos,
             DocDocument::SetNodeAttribute(
                 Run, "item",
                 AttributeOf(Event.Tag.Attributes, QStringLiteral("item")));
-        } else if (Event.Tag.Name == QLatin1String("xref")) {
+        } else if (Event.Tag.Name == QLatin1String("xref") ||
+                   Event.Tag.Name == QLatin1String("relref") ||
+                   Event.Tag.Name == QLatin1String("eref")) {
             // The marker shows its rendered form (the bracket,
-            // the section, or the counter); that text is the
-            // marker's own display, not text the author typed.
-            // It comes off the front or the back, and anything
-            // left is text typed into the marker, kept as
-            // ordinary text. When the display itself was edited
-            // so neither end matches, the non-glyph text is
-            // kept, as for other markers.
+            // the section, or the counter for an xref; the section
+            // in the target document for a relref; the web address
+            // for an eref); that text is the marker's own display,
+            // not text the author typed. It comes off the front or
+            // the back, and anything left is text typed into the
+            // marker, kept as ordinary text. When the display itself
+            // was edited so neither end matches, the non-glyph text
+            // is kept, as for other markers. (Bug 593: a relref or
+            // eref renders real text now, so it needs the same
+            // stripping as an xref, or the display would save as
+            // stray text beside the element.)
             QString Shown = MarkerText(Event.Tag, DisplayNames);
             QString Kept = Event.Text;
             if (!Shown.isEmpty() && Kept.startsWith(Shown)) {
@@ -2780,6 +2878,15 @@ static xmlNodePtr NodeFromBlock(const QTextBlock& Block)
     QVector<DocEvent> Events;
     AppendBlockEvents(Events, Block);
     xmlNodePtr Paragraph = NewNode("t");
+    // The paragraph's own attributes (anchor, hang text,
+    // indent, keep-with switches, base address, language) ride
+    // on the block in DocTProperty, the same per-block storage
+    // a list item uses, so the read-back writes them back onto
+    // the rebuilt element. A block with none writes a bare
+    // <t>, as before. The attributes are stamped on load by
+    // InsertNodeRuns and set by SetTAttribute.
+    SetNodeAttributes(Paragraph, AttributesFromVariant(
+        Block.blockFormat().property(DocTProperty)));
     int Pos = 0;
     // The display names ride on the block's own text document,
     // so a pasted block reads back with the same mappings the
@@ -3220,6 +3327,26 @@ static void SetListItemAttributes(
 }
 
 /**
+ * @brief Sets a plain paragraph block's <t> attributes.
+ * @param Cursor The cursor in the block.
+ * @param Attributes The <t> element's attributes, in file
+ *        order; empty clears them.
+ */
+static void SetTAttributes(
+    QTextCursor& Cursor,
+    const QVector<QPair<QString, QString>>& Attributes)
+{
+    QTextBlockFormat Format = Cursor.blockFormat();
+    if (Attributes.isEmpty()) {
+        Format.clearProperty(DocTProperty);
+    } else {
+        Format.setProperty(DocTProperty,
+                           AttributesToVariant(Attributes));
+    }
+    Cursor.setBlockFormat(Format);
+}
+
+/**
  * @brief Marks the cursor's block as one line of a sourcecode
  *        element, indented like rendered code.
  * @param Cursor The cursor in the block.
@@ -3232,6 +3359,10 @@ static void SetSourceProperties(
     QTextBlockFormat Format = Cursor.blockFormat();
     Format.setProperty(DocSourceProperty, AttributesToVariant(Attributes));
     Format.setProperty(DocSourceKindProperty, QStringLiteral("sourcecode"));
+    // A sourcecode block is no <t>: the paragraph's own
+    // attributes go with the element, so they do not survive
+    // on the block to be written back later.
+    Format.clearProperty(DocTProperty);
     Format.setIndent(1);
     // Code lines sit tight: no paragraph spacing.
     Format.setBottomMargin(0);
@@ -3284,6 +3415,9 @@ static void SetFigureProperties(QTextCursor& Cursor, const QString& Kind,
     Format.setProperty(DocFigureGroupProperty, Group);
     Format.setProperty(DocFigureRoleProperty, Role);
     Format.setProperty(DocFigurePayloadProperty, Payload);
+    // A figure block is no <t>: the paragraph's own
+    // attributes go with the element.
+    Format.clearProperty(DocTProperty);
     Format.setIndent(Role == QLatin1String("artwork") ? 1 : 0);
     // Figure blocks sit tight: no paragraph spacing.
     Format.setBottomMargin(0);
@@ -3360,6 +3494,11 @@ static void SetTableProperties(QTextCursor& Cursor, int Group,
     Format.setProperty(DocTableGroupProperty, Group);
     Format.setProperty(DocTableRoleProperty, Role);
     Format.setProperty(DocTablePayloadProperty, Payload);
+    // A table block is no <t>: the paragraph's own
+    // attributes go with the element, and a cell block's <t>
+    // is read from its own content, not from the paragraph
+    // the table was inserted into.
+    Format.clearProperty(DocTProperty);
     // Table blocks sit tight: no paragraph spacing.
     Format.setBottomMargin(0);
     Cursor.setBlockFormat(Format);
@@ -3802,14 +3941,30 @@ static void InsertNodeChildren(QTextCursor& Cursor, xmlNodePtr Node,
  *
  * The node is a <t>, a <name>, a table cell, or a list item
  * element: its children are the runs. The tag stack starts
- * empty, as every old caller started it.
+ * empty, as every old caller started it. When StampTAttributes
+ * is set and the node is a <t>, the <t> element's own
+ * attributes are stamped onto the cursor's block as well, so
+ * a loaded paragraph keeps them for the read-back (NodeFromBlock
+ * writes them back onto the rebuilt element). The stamp sets
+ * or clears the property outright, so a <t> with no
+ * attributes leaves nothing behind from the block before it.
+ * Load paths pass true; paste and inline dialogs leave the
+ * default, so a pasted paragraph never wipes the paragraph
+ * it lands in.
  * @param Cursor The cursor.
  * @param Node The node whose children are inserted; borrowed.
+ * @param StampTAttributes True when the node's <t> attributes
+ *        are to be stamped onto the block (load only).
  */
-static void InsertNodeRuns(QTextCursor& Cursor, xmlNodePtr Node)
+static void InsertNodeRuns(QTextCursor& Cursor, xmlNodePtr Node,
+                           bool StampTAttributes = false)
 {
     DocTagStack Stack;
     InsertNodeChildren(Cursor, Node, Stack);
+    if (StampTAttributes && Node != nullptr &&
+        DocDocument::NodeNameEquals(Node, "t")) {
+        SetTAttributes(Cursor, NodeAttributes(Node));
+    }
 }
 
 /**
@@ -4373,7 +4528,7 @@ static void InsertContainerNode(QTextCursor& Cursor, xmlNodePtr ContainerNode)
         }
         First = false;
         SetContainerProperties(Cursor, Kind, Group, Attributes);
-        InsertNodeRuns(Cursor, Child);
+        InsertNodeRuns(Cursor, Child, true);
     }
     if (First) {
         // No <t> child: one empty block, so the region shows
@@ -5386,7 +5541,7 @@ static void InsertListNode(QTextCursor& Cursor, xmlNodePtr ListNode)
             Heads.append(Cursor.block());
         }
         if (Item.ItemNode != nullptr) {
-            InsertNodeRuns(Cursor, Item.ItemNode);
+            InsertNodeRuns(Cursor, Item.ItemNode, true);
         }
     }
     int EndPos = Cursor.position();
@@ -5461,6 +5616,10 @@ static void InsertParagraphBreak(QTextCursor& Cursor)
     Format.clearProperty(DocTableRoleProperty);
     Format.clearProperty(DocTablePayloadProperty);
     Format.clearProperty(DocTableCellProperty);
+    // A new paragraph starts without the <t> attributes of
+    // the paragraph it split from: the anchor stays on the
+    // first half, or it would be written twice.
+    Format.clearProperty(DocTProperty);
     Format.setBottomMargin(ParagraphGap(Cursor.document()));
     Cursor.setBlockFormat(Format);
     Cursor.setCharFormat(QTextCharFormat());
@@ -6798,6 +6957,43 @@ static bool IsListBlock(const QTextBlock& Block)
         return true;
     }
     return ListRoleOf(Block) == QLatin1String("continuation");
+}
+
+/**
+ * @brief True when a block is a plain paragraph: one <t> element, nothing else.
+ *
+ * A plain paragraph carries no list, sourcecode, figure,
+ * table, or container claim, and sits in no table frame. It
+ * is the default block kind, so every other kind is excluded
+ * explicitly: a list block, a sourcecode line, a figure or
+ * table block (caption included), and an aside or blockquote
+ * paragraph are all something else, and the Text options menu
+ * and the <t> setters refuse them. A comment body node shows
+ * in a plain block, so it is not excluded here.
+ * @param Block The block.
+ * @return True when the block is a plain paragraph.
+ */
+static bool IsPlainParagraphBlock(const QTextBlock& Block)
+{
+    if (!Block.isValid()) {
+        return false;
+    }
+    if (IsListBlock(Block) || IsSourceCodeBlock(Block) ||
+        IsFigureBlock(Block) || IsContainerBlock(Block) ||
+        IsTableCaptionBlock(Block)) {
+        return false;
+    }
+    // Block is const here, so Block.document() is const, but
+    // TableOfBlock only reads: it builds a cursor to ask which
+    // table the block sits in and never modifies the document,
+    // so casting the const away is safe. (Bug 593 build: the
+    // finish-elements <t> gate did not compile without it.)
+    if (Block.document() != nullptr &&
+        TableOfBlock(const_cast<QTextDocument*>(Block.document()),
+                     Block) != nullptr) {
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -10366,6 +10562,13 @@ bool TextEditor::eventFilter(QObject* Watched, QEvent* Event)
                 Cursor.removeSelectedText();
             }
             Cursor.insertBlock();
+            // The new paragraph starts without the <t>
+            // attributes of the paragraph it split from: the
+            // anchor stays on the first half, or it would be
+            // written twice.
+            QTextBlockFormat SplitFormat = Cursor.blockFormat();
+            SplitFormat.clearProperty(DocTProperty);
+            Cursor.setBlockFormat(SplitFormat);
             // Bug 551: the new paragraph is plain prose, so its
             // typing format is plain too, matching the reset
             // InsertParagraphBreak applies (5219). Without it
@@ -10661,7 +10864,9 @@ void TextEditor::SetBodyNodes(const QVector<xmlNodePtr>& Nodes)
                                   QStringLiteral("-->"),
                               FormatForMarker(DocTagStack(), Marker));
         } else {
-            InsertNodeRuns(Cursor, Node);
+            // A top-level <t> stamps its own attributes onto
+            // the block, so the read-back writes them back.
+            InsertNodeRuns(Cursor, Node, true);
         }
     }
     EnsureTrailingPlainParagraph();
@@ -11054,9 +11259,12 @@ QVector<xmlNodePtr> TextEditor::BodyNodes(int KeepFigureIndex) const
             // keeps blank lines out of the saved body. The
             // empty paragraph the editor keeps after a trailing
             // sourcecode block is an editing convenience, not
-            // content, and it drops with the rest.
+            // content, and it drops with the rest. A paragraph
+            // with attributes is kept even when blank: an
+            // anchored empty <t> is a cross-reference target,
+            // as an empty aside carrying attributes is kept.
             xmlNodePtr Node = NodeFromBlock(Block);
-            if (!NodeIsBlank(Node)) {
+            if (!NodeIsBlank(Node) || !NodeAttributes(Node).isEmpty()) {
                 Nodes.append(Node);
             } else {
                 xmlFreeNode(Node);
@@ -11722,6 +11930,7 @@ void TextEditor::OnContextMenuRequested(const QPoint& Pos)
     AddContainerOptionsActions(Menu, At);
     AddListOptionsActions(Menu, At);
     AddListItemOptionsActions(Menu, At);
+    AddTextOptionsActions(Menu, At);
     AddTableOptionsActions(Menu, At);
     AddFigureOptionsActions(Menu, At);
     AddTagActions(Menu);
@@ -12783,57 +12992,29 @@ void TextEditor::AddReferenceSubmenu(QMenu* Menu)
     connect(SectionAction, &QAction::triggered, this, [this]() {
         InsertInternalSectionReference();
     });
-    // Target anchor (Bug 586): the figures and tables, the
-    // non-section internal targets. Sections stay under
-    // Section... above, so they are not listed here twice.
-    // A submenu, one action per target, not the old Internal
-    // dialog: the author picks the target straight from the
-    // menu. Disabled, not absent, when there is nothing to
-    // pick.
-    QVector<DocDocument::InternalTarget> NonSectionTargets;
+    // Target anchor (Bug 586 follow-up): the figures and
+    // tables, the non-section internal targets. Sections stay
+    // under Section... above, so they are not listed here
+    // twice. A picker dialog, the way Section... does it: one
+    // action opens the list instead of a submenu with one
+    // action per target. Disabled, not absent, when there is
+    // nothing to pick.
+    QAction* TargetAction =
+        InternalMenu->addAction(tr("Target anchor..."));
+    bool HasNonSectionTarget = false;
     if (_Document != nullptr) {
         for (const DocDocument::InternalTarget& Target :
              _Document->InternalTargets()) {
             if (Target.Kind != QLatin1String("Section")) {
-                NonSectionTargets.append(Target);
+                HasNonSectionTarget = true;
+                break;
             }
         }
     }
-    QMenu* TargetMenu = InternalMenu->addMenu(tr("Target anchor"));
-    TargetMenu->setEnabled(!NonSectionTargets.isEmpty());
-    if (!NonSectionTargets.isEmpty()) {
-        QSet<QString> Seen;
-        for (const DocDocument::InternalTarget& Target :
-             NonSectionTargets) {
-            // A figure or table shows its title and its kind,
-            // as the old Internal list did; figures and tables
-            // carry no outline number. Two targets with the
-            // same title and kind need different strings.
-            QString Item = Target.Number.isEmpty()
-                ? Target.Title
-                : Target.Number + QStringLiteral(" ") + Target.Title;
-            Item += QStringLiteral(" (") + Target.Kind +
-                QStringLiteral(")");
-            QString Unique = Item;
-            int Suffix = 2;
-            while (Seen.contains(Unique)) {
-                Unique = Item + QStringLiteral(" ") +
-                    QString::number(Suffix++);
-            }
-            Seen.insert(Unique);
-            QAction* TargetAction = TargetMenu->addAction(Unique);
-            connect(TargetAction, &QAction::triggered, this,
-                    [this, Target]() {
-                // The same citing path as Section...: the
-                // owner ensures the anchor first, so the
-                // cross-reference always resolves, then asks
-                // the form and inserts the cross-reference.
-                emit MakeReferenceRequested(
-                    InternalSectionXrefAction, Target.Node, QString(),
-                    QString());
-            });
-        }
-    }
+    TargetAction->setEnabled(HasNonSectionTarget);
+    connect(TargetAction, &QAction::triggered, this, [this]() {
+        InsertInternalTargetReference();
+    });
     QMenu* ExternalMenu = ReferenceMenu->addMenu(tr("External"));
     QVector<DocBibEntry> Entries = BibliographyEntries(_Document, _BibCache);
     for (const DocBibEntry& Entry : Entries) {
@@ -12994,6 +13175,76 @@ void TextEditor::InsertInternalSectionReference()
     }
     emit MakeReferenceRequested(InternalSectionXrefAction,
                                 Sections[Index].Node, QString(),
+                                QString());
+}
+
+/**
+ * @brief Picks a non-section internal target and asks the owner to cite it.
+ *
+ * The document's figures and tables in document order, by
+ * title and kind with the outline number in front when the
+ * target has one, exactly the way Section... lists sections:
+ * a QInputDialog::getItem picker, not a submenu. Sections
+ * stay under Section... and are not listed here. The picked
+ * target goes to the owner through MakeReferenceRequested
+ * (InternalSectionXrefAction), which gives it an anchor when
+ * it has none and asks the form. Nothing is picked without a
+ * document, or when the document has no non-section targets.
+ */
+void TextEditor::InsertInternalTargetReference()
+{
+    if (_Document == nullptr) {
+        return;
+    }
+    QVector<DocDocument::InternalTarget> Targets;
+    for (const DocDocument::InternalTarget& Target :
+         _Document->InternalTargets()) {
+        if (Target.Kind != QLatin1String("Section")) {
+            Targets.append(Target);
+        }
+    }
+    if (Targets.isEmpty()) {
+        return;
+    }
+    QStringList Items;
+    QSet<QString> Seen;
+    for (const DocDocument::InternalTarget& Target : Targets) {
+        // A figure or table shows its title and its kind, as
+        // the old Internal list did, with its outline number
+        // in front when it has one. QInputDialog returns the
+        // picked string, so two targets with the same number,
+        // title, and kind need different strings.
+        QString Item = Target.Number.isEmpty()
+            ? Target.Title
+            : Target.Number + QStringLiteral(" ") + Target.Title;
+        Item += QStringLiteral(" (") + Target.Kind +
+            QStringLiteral(")");
+        QString Unique = Item;
+        int Suffix = 2;
+        while (Seen.contains(Unique)) {
+            Unique = Item + QStringLiteral(" ") +
+                QString::number(Suffix++);
+        }
+        Seen.insert(Unique);
+        Items.append(Unique);
+    }
+    bool Ok = false;
+    QString Picked = QInputDialog::getItem(this,
+                                           tr("Internal Reference"),
+                                           tr("Target anchor:"), Items, 0,
+                                           false, &Ok);
+    if (!Ok) {
+        return;
+    }
+    int Index = Items.indexOf(Picked);
+    if (Index < 0 || Index >= Targets.size()) {
+        return;
+    }
+    // The same citing path as Section...: the owner ensures
+    // the anchor first, so the cross-reference always
+    // resolves, then asks the form and inserts it.
+    emit MakeReferenceRequested(InternalSectionXrefAction,
+                                Targets[Index].Node, QString(),
                                 QString());
 }
 
@@ -13552,6 +13803,24 @@ static QVector<QPair<QString, QString>> ListAttributesAt(
     }
     return AttributesFromVariant(
         Block.blockFormat().property(DocListProperty));
+}
+
+/**
+ * @brief Returns a plain paragraph's <t> attributes at a position.
+ * @param Document The document.
+ * @param Pos A position in the paragraph.
+ * @return The <t> element's attributes, or empty when the
+ *         position is in no plain paragraph.
+ */
+static QVector<QPair<QString, QString>> TAttributesAt(
+    QTextDocument* Document, int Pos)
+{
+    QTextBlock Block = Document->findBlock(Pos);
+    if (!IsPlainParagraphBlock(Block)) {
+        return QVector<QPair<QString, QString>>();
+    }
+    return AttributesFromVariant(
+        Block.blockFormat().property(DocTProperty));
 }
 
 /**
@@ -14674,6 +14943,151 @@ void TextEditor::AddListItemOptionsActions(QMenu* Menu, const QPoint& Pos)
         });
 }
 
+/**
+ * @brief Adds the "Text options" submenu when the click lands in a plain paragraph.
+ *
+ * The submenu offers the <t> element's settable attributes,
+ * in alphabetical order: the anchor, the hang text, the
+ * indent, the keep-with-next and keep-with-previous switches,
+ * and the base address and the language. pn is prep-tool
+ * assigned and is never offered. Each prompt is prefilled
+ * with the attribute's current value, or its schema default
+ * when unset (indent "0"); empty clears it, and a value
+ * equal to the schema default removes the attribute. The
+ * anchor change goes through AnchorChangeRequested with
+ * PartKind "t", so the owner refuses a cited delete and
+ * renames cross-references. Nothing is added when the click
+ * is not in a plain paragraph: list, sourcecode, figure,
+ * table, and container blocks keep their own menus.
+ * @param Menu The menu being built.
+ * @param Pos The click position, in viewport coordinates.
+ */
+void TextEditor::AddTextOptionsActions(QMenu* Menu, const QPoint& Pos)
+{
+    QTextCursor Clicked = _TextEdit->cursorForPosition(Pos);
+    QTextBlock Block = Clicked.block();
+    if (!IsPlainParagraphBlock(Block)) {
+        return;
+    }
+    int FirstBlockPos = Block.position();
+    QVector<QPair<QString, QString>> Attributes =
+        TAttributesAt(_TextEdit->document(), FirstBlockPos);
+    QMenu* Options = Menu->addMenu(tr("Text options"));
+    QAction* AnchorAction = Options->addAction(tr("Anchor..."));
+    connect(AnchorAction, &QAction::triggered, this, [this, FirstBlockPos]() {
+        QTextDocument* Document = _TextEdit->document();
+        if (!IsPlainParagraphBlock(Document->findBlock(FirstBlockPos))) {
+            return;
+        }
+        QVector<QPair<QString, QString>> Current =
+            TAttributesAt(Document, FirstBlockPos);
+        bool Ok = false;
+        QString Value = QInputDialog::getText(
+            this, tr("Text options"), tr("Anchor:"),
+            QLineEdit::Normal,
+            AttributeOf(Current, QStringLiteral("anchor")), &Ok);
+        if (!Ok) {
+            return;
+        }
+        // The editor asks the owner to change the anchor. The
+        // owner refuses a delete when the anchor is cited,
+        // renames the cross-references when it changes, and
+        // calls SetTAnchor to set it. PartKind "t" marks this
+        // as a paragraph anchor, not a list or list-item one.
+        emit AnchorChangeRequested(
+            AttributeOf(Current, QStringLiteral("anchor")),
+            Value.trimmed(), FirstBlockPos, false,
+            QStringLiteral("t"));
+    });
+    auto ReadT = [this, FirstBlockPos]() {
+        return TAttributesAt(_TextEdit->document(), FirstBlockPos);
+    };
+    auto ApplyT = [this, FirstBlockPos](
+        const QVector<QPair<QString, QString>>& Attributes) {
+        ApplyTAttributes(FirstBlockPos, Attributes);
+    };
+    AddTextAttributeAction(
+        this, Options, tr("Hang text"), tr("Text options"),
+        QStringLiteral("hangText"), ReadT, ApplyT);
+    // Indent is free text (v3.rng gives no enumerated values,
+    // default "0"): prefilled with the current value, or the
+    // default when unset. Empty clears it, and the default
+    // value removes the attribute, as with the keep switches.
+    QAction* IndentAction = Options->addAction(tr("Indent..."));
+    connect(IndentAction, &QAction::triggered, this, [this, FirstBlockPos]() {
+        QTextDocument* Document = _TextEdit->document();
+        if (!IsPlainParagraphBlock(Document->findBlock(FirstBlockPos))) {
+            return;
+        }
+        QVector<QPair<QString, QString>> Current =
+            TAttributesAt(Document, FirstBlockPos);
+        bool Ok = false;
+        QString Value = QInputDialog::getText(
+            this, tr("Text options"), tr("Indent:"),
+            QLineEdit::Normal,
+            PrefillAttribute(Current, QStringLiteral("indent"),
+                             QStringLiteral("0")),
+            &Ok);
+        if (!Ok) {
+            return;
+        }
+        QString Trimmed = Value.trimmed();
+        if (Trimmed.isEmpty() || Trimmed == QLatin1String("0")) {
+            RemoveAttribute(Current, QStringLiteral("indent"));
+        } else {
+            SetAttribute(Current, QStringLiteral("indent"), Trimmed);
+        }
+        ApplyTAttributes(FirstBlockPos, Current);
+    });
+    // keepWithNext and keepWithPrevious (v3.rng, default
+    // "false"): a checked box writes "true"; unchecking
+    // removes the attribute, the default.
+    QAction* KeepNextAction = Options->addAction(tr("Keep with next"));
+    KeepNextAction->setCheckable(true);
+    KeepNextAction->setChecked(
+        AttributeOf(Attributes, QStringLiteral("keepWithNext")) ==
+        QLatin1String("true"));
+    connect(KeepNextAction, &QAction::triggered, this,
+            [this, FirstBlockPos](bool Checked) {
+                QVector<QPair<QString, QString>> Current =
+                    TAttributesAt(_TextEdit->document(), FirstBlockPos);
+                if (Checked) {
+                    SetAttribute(Current, QStringLiteral("keepWithNext"),
+                                 QStringLiteral("true"));
+                } else {
+                    RemoveAttribute(Current,
+                                    QStringLiteral("keepWithNext"));
+                }
+                ApplyTAttributes(FirstBlockPos, Current);
+            });
+    QAction* KeepPreviousAction =
+        Options->addAction(tr("Keep with previous"));
+    KeepPreviousAction->setCheckable(true);
+    KeepPreviousAction->setChecked(
+        AttributeOf(Attributes, QStringLiteral("keepWithPrevious")) ==
+        QLatin1String("true"));
+    connect(KeepPreviousAction, &QAction::triggered, this,
+            [this, FirstBlockPos](bool Checked) {
+                QVector<QPair<QString, QString>> Current =
+                    TAttributesAt(_TextEdit->document(), FirstBlockPos);
+                if (Checked) {
+                    SetAttribute(Current,
+                                 QStringLiteral("keepWithPrevious"),
+                                 QStringLiteral("true"));
+                } else {
+                    RemoveAttribute(Current,
+                                    QStringLiteral("keepWithPrevious"));
+                }
+                ApplyTAttributes(FirstBlockPos, Current);
+            });
+    AddTextAttributeAction(
+        this, Options, tr("Xml:base"), tr("Text options"),
+        QStringLiteral("xml:base"), ReadT, ApplyT);
+    AddTextAttributeAction(
+        this, Options, tr("Xml:lang"), tr("Text options"),
+        QStringLiteral("xml:lang"), ReadT, ApplyT);
+}
+
 void TextEditor::AddTableAlignActions(
     QMenu* Options,
     const QVector<QPair<QString, QString>>& Attributes,
@@ -15353,6 +15767,84 @@ void TextEditor::ApplyListItemAttributes(
         Cursor.setPosition(Target.position());
         SetListItemAttributes(Cursor, Attributes);
     }
+    Cursor.endEditBlock();
+}
+
+/**
+ * @brief Sets the anchor on one plain paragraph (<t>).
+ *
+ * Called by the owner after it has checked the old anchor
+ * is not cited and updated the cross-references. An empty
+ * anchor clears it. The change syncs to the model through
+ * the usual TextChanged path.
+ * @param FirstBlockPos The paragraph's first block, in the editor.
+ * @param Anchor The anchor to set, empty to clear it.
+ */
+void TextEditor::SetTAnchor(int FirstBlockPos, const QString& Anchor)
+{
+    // The owner calls this after checking the old anchor is
+    // not cited and updating the cross-references. An empty
+    // anchor clears it.
+    SetTAttribute(FirstBlockPos, QStringLiteral("anchor"), Anchor);
+}
+
+/**
+ * @brief Sets one attribute on one plain paragraph (<t>).
+ *
+ * The attribute is written into the paragraph's attributes
+ * on its block, so the read-back picks it up. An empty value
+ * clears it. One edit block, so the change is a single undo.
+ * For the anchor, the owner calls SetTAnchor instead, after
+ * checking the old anchor is not cited and updating the
+ * cross-references. Nothing is done when the block is no
+ * plain paragraph: list, sourcecode, figure, table, and
+ * container blocks keep their own setters.
+ * @param FirstBlockPos The paragraph's first block, in the editor.
+ * @param Name The attribute name, e.g. "xml:base".
+ * @param Value The value to set, empty to clear it.
+ */
+void TextEditor::SetTAttribute(int FirstBlockPos, const QString& Name,
+                               const QString& Value)
+{
+    QTextDocument* Document = _TextEdit->document();
+    QTextBlock Block = Document->findBlock(FirstBlockPos);
+    if (!IsPlainParagraphBlock(Block)) {
+        return;
+    }
+    QVector<QPair<QString, QString>> Current = AttributesFromVariant(
+        Block.blockFormat().property(DocTProperty));
+    QString Trimmed = Value.trimmed();
+    if (Trimmed.isEmpty()) {
+        RemoveAttribute(Current, Name);
+    } else {
+        SetAttribute(Current, Name, Trimmed);
+    }
+    ApplyTAttributes(FirstBlockPos, Current);
+}
+
+/**
+ * @brief Writes an attribute list onto one plain paragraph (<t>).
+ *
+ * The list is stamped onto the paragraph's block, so the
+ * read-back picks it up. One edit block, so the change is a
+ * single undo. Nothing is done when the block is no plain
+ * paragraph.
+ * @param FirstBlockPos The paragraph's first block, in the editor.
+ * @param Attributes The <t> element's attributes, in file order.
+ */
+void TextEditor::ApplyTAttributes(
+    int FirstBlockPos,
+    const QVector<QPair<QString, QString>>& Attributes)
+{
+    QTextDocument* Document = _TextEdit->document();
+    QTextBlock Block = Document->findBlock(FirstBlockPos);
+    if (!IsPlainParagraphBlock(Block)) {
+        return;
+    }
+    QTextCursor Cursor(Document);
+    Cursor.beginEditBlock();
+    Cursor.setPosition(Block.position());
+    SetTAttributes(Cursor, Attributes);
     Cursor.endEditBlock();
 }
 

@@ -126,6 +126,22 @@ public:
     QStringList CachedAnchors(const QString& Url) const;
 
     /**
+     * @brief The target URL of the cached reference carrying an anchor, or empty when none does.
+     *
+     * The target lives only in the cached file itself: a simple
+     * reference carries its anchor and target on its root
+     * <reference> element, and a group carries them on an inner
+     * <reference> element inside the <referencegroup>. A group
+     * root anchor itself (for example BCP14) carries no target
+     * and returns empty.
+     * @param Anchor The reference anchor.
+     * @return The target URL, or empty when no cached entry
+     * provides that anchor or the matching reference carries
+     * no target.
+     */
+    QString TargetForAnchor(const QString& Anchor) const;
+
+    /**
      * @brief Fetches the addresses that are not cached yet.
      *
      * Only http(s) addresses are fetched; anything else is recorded

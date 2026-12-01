@@ -632,14 +632,52 @@ private slots:
 
     /**
      * @brief Shows the comments and processing instructions
-     *        dialog, with one tab for each.
+     *        on the Settings page, with one tab for each.
      *
-     * Bugs 564/566: comments and processing instructions are
-     * document-wide, so one dialog lists them all, in
-     * document order, and lets the author edit, add, and
-     * remove them.
+     * Bugs 564/566 follow-up: the dialog is gone; the same
+     * two-tab Add/Edit/Remove UI lives in a section of the
+     * Settings page, over the same CommentItems data.
      */
-    void OnCommentsAndProcessingInstructions();
+    void OnSettingsCommentAdd();
+
+    /**
+     * @brief Edits the selected comment on the Settings page.
+     *
+     * Bugs 564/566 follow-up.
+     */
+    void OnSettingsCommentEdit();
+
+    /**
+     * @brief Removes the selected comment on the Settings page,
+     *        after confirming when it holds text.
+     *
+     * Bugs 564/566 follow-up.
+     */
+    void OnSettingsCommentRemove();
+
+    /**
+     * @brief Adds a processing instruction on the Settings page,
+     *        in the place the place box names.
+     *
+     * Bugs 564/566 follow-up.
+     */
+    void OnSettingsPiAdd();
+
+    /**
+     * @brief Edits the selected processing instruction on the
+     *        Settings page.
+     *
+     * Bugs 564/566 follow-up.
+     */
+    void OnSettingsPiEdit();
+
+    /**
+     * @brief Removes the selected processing instruction on the
+     *        Settings page, after confirming.
+     *
+     * Bugs 564/566 follow-up.
+     */
+    void OnSettingsPiRemove();
 
     /**
      * @brief Asks for an RFC number and opens the published RFC
@@ -786,6 +824,24 @@ private slots:
     void OnEditSettingsNoteName();
 
     /**
+     * @brief Writes the note's title attribute into the
+     *        document; empty removes it.
+     */
+    void OnSettingsNoteTitleEdited();
+
+    /**
+     * @brief Writes the note's xml:base attribute into the
+     *        document; empty removes it.
+     */
+    void OnSettingsNoteXmlBaseEdited();
+
+    /**
+     * @brief Writes the note's xml:lang attribute into the
+     *        document; empty removes it.
+     */
+    void OnSettingsNoteXmlLangEdited();
+
+    /**
      * @brief Writes the note's remove-before-publishing choice
      *        into the document.
      */
@@ -824,6 +880,96 @@ private slots:
     void OnRemoveBoilerplate();
 
     /**
+     * @brief Shows the selected boilerplate section's body in
+     *        the Boilerplate page editor.
+     */
+    void OnBoilerplateSectionSelected();
+
+    /**
+     * @brief Writes the edited boilerplate section body into
+     *        the document.
+     */
+    void OnBoilerplateBodyEdited();
+
+    /**
+     * @brief Opens the inline editor for the selected
+     *        boilerplate section's title.
+     */
+    void OnEditBoilerplateTitle();
+
+    /**
+     * @brief Applies the Boilerplate page anchor field through
+     *        the anchor owner check.
+     */
+    void OnBoilerplateAnchorEdited();
+
+    /**
+     * @brief Writes the selected boilerplate section's
+     *        numbered attribute: checked is the schema
+     *        default, so the attribute is removed; unchecked
+     *        writes numbered="false".
+     *
+     * Item 8: the section-attribute controls on the
+     * Boilerplate page, mirroring the section details page.
+     */
+    void OnBoilerplateNumberedChanged();
+
+    /**
+     * @brief Writes the selected boilerplate section's toc
+     *        attribute: Default is the schema default, so the
+     *        attribute is removed; Include writes
+     *        toc="include" and Exclude writes toc="exclude".
+     */
+    void OnBoilerplateTocChanged();
+
+    /**
+     * @brief Writes the selected boilerplate section's
+     *        removeInRFC attribute: a checked box writes
+     *        removeInRFC="true"; an unchecked box removes the
+     *        attribute (schema default).
+     */
+    void OnBoilerplateRemoveInRFCChanged();
+
+    /**
+     * @brief Writes the selected boilerplate section's
+     *        xml:base attribute; an empty field removes it.
+     */
+    void OnBoilerplateXmlBaseEdited();
+
+    /**
+     * @brief Writes the selected boilerplate section's
+     *        xml:lang attribute; an empty field removes it.
+     */
+    void OnBoilerplateXmlLangEdited();
+
+    /**
+     * @brief Adds a section to the boilerplate, after the
+     *        selected one.
+     */
+    void OnAddBoilerplateSection();
+
+    /**
+     * @brief Removes the selected boilerplate section, after
+     *        confirming; removing the last one removes the
+     *        whole boilerplate.
+     */
+    void OnRemoveBoilerplateSection();
+
+    /**
+     * @brief Writes the edited draft name into the document.
+     *
+     * A blank name is refused: the draft name is required
+     * for the output file names, so the old name is kept.
+     */
+    void OnDocumentNameEdited();
+
+    /**
+     * @brief Writes the edited document language into the
+     *        <rfc> element's xml:lang; empty removes it.
+     */
+    void OnDocumentLangEdited();
+
+    /**
      * @brief Writes the document consensus checkbox into the
      *        <rfc> element.
      *
@@ -838,6 +984,24 @@ private slots:
      * @brief Writes the edited abstract into the document.
      */
     void OnAbstractEdited();
+
+    /**
+     * @brief Applies the Abstract page anchor field through
+     *        the anchor owner check.
+     */
+    void OnAbstractAnchorEdited();
+
+    /**
+     * @brief Writes the abstract's xml:base attribute into
+     *        the document; empty removes it.
+     */
+    void OnAbstractXmlBaseEdited();
+
+    /**
+     * @brief Writes the abstract's xml:lang attribute into
+     *        the document; empty removes it.
+     */
+    void OnAbstractXmlLangEdited();
 
     /**
      * @brief Writes the edited author fields into the document.
@@ -948,6 +1112,7 @@ private:
         KindAuthor,
         KindAbstract,
         KindDate,
+        KindBoilerplate,
         KindMiddle,
         KindSection,
         KindBack,
@@ -1071,6 +1236,68 @@ private:
      *        title settings, series info, lists, and first note.
      */
     void FillDocumentSettingsForm();
+
+    /**
+     * @brief Fills the Abstract page attribute fields (anchor,
+     *        xml:base, xml:lang) from the <abstract> element.
+     *
+     * The fields are disabled while the document has no
+     * <abstract> element.
+     */
+    void FillAbstractAttributes();
+
+    /**
+     * @brief Fills the Boilerplate page: the section list, the
+     *        selected section's title, anchor, and body, and
+     *        the Add/Remove buttons.
+     *
+     * A document with no boilerplate shows the empty state
+     * and only Add.
+     */
+    void FillBoilerplateForm();
+
+    /**
+     * @brief Fills the Boilerplate page's selected section:
+     *        its title, anchor, body, and preserved label.
+     */
+    void FillBoilerplateSection();
+
+    /**
+     * @brief The boilerplate section at an index, borrowed.
+     * @param Index The section index, or -1 for none.
+     * @return The section node, or nullptr.
+     */
+    xmlNodePtr BoilerplateSectionNode(int Index) const;
+
+    /**
+     * @brief Fills the Settings page comment and processing
+     *        instruction tables from the document, and the
+     *        place box (whose Boilerplate entry only shows
+     *        while a boilerplate exists).
+     */
+    void FillSettingsCommentTables();
+
+    /**
+     * @brief The selected row's index into _CommentItems, or -1.
+     * @param Table The comments table or the PIs table.
+     * @return The item index, or -1 when none is selected.
+     */
+    int SelectedSettingsComment(QTableWidget* Table) const;
+
+    /**
+     * @brief Where a new comment or PI goes for a place and a
+     *        table: the parent to append to, or the node to
+     *        insert after.
+     * @param Place The place box value (0 Document, 1 Front,
+     *        2 Middle, 3 Back, 4 Boilerplate, 5 after the
+     *        selected row).
+     * @param Table The comments table or the PIs table.
+     * @param Parent Receives the parent to append to.
+     * @param After Receives the node to insert after.
+     * @return False when the place names nothing to add to.
+     */
+    bool ResolveSettingsCommentPlace(int Place, QTableWidget* Table,
+                                     xmlNodePtr& Parent, xmlNodePtr& After);
 
     /**
      * @brief Fills the author form with the shown author.
@@ -1409,6 +1636,13 @@ private:
     // editor that has not been filled for this document must not
     // overwrite the loaded section body.
     bool _SectionBodyCurrent;
+    // True only while the boilerplate editor holds content
+    // filled from the current document, as for the abstract
+    // and section editors above.
+    bool _BoilerplateEditCurrent;
+    // The boilerplate section the Boilerplate page shows, as its
+    // index in BoilerplateSectionNodes, or -1 when none is shown.
+    int _BoilerplateSectionIndex;
     std::unique_ptr<SpellChecker> _SpellChecker;
     QString _SelectedKey;
     int _AuthorIndex;
@@ -1442,6 +1676,9 @@ private:
 
     QLabel* _GroupLabel;
     TextEditor* _AbstractEdit;
+    QLineEdit* _AbstractAnchorEdit;
+    QLineEdit* _AbstractBaseEdit;
+    QLineEdit* _AbstractLangEdit;
     QLabel* _AbstractPreservedLabel;
     QLabel* _DateLabel;
     QLabel* _ReferencesLabel;
@@ -1529,6 +1766,9 @@ private:
     QPlainTextEdit* _SettingsKeywordsEdit;
     QGroupBox* _SettingsNoteGroup;
     QLineEdit* _SettingsNoteNameEdit;
+    QLineEdit* _SettingsNoteTitleEdit;
+    QLineEdit* _SettingsNoteBaseEdit;
+    QLineEdit* _SettingsNoteLangEdit;
     QCheckBox* _SettingsNoteRemoveCheck;
     TextEditor* _SettingsNoteEdit;
     QPushButton* _SettingsAddNoteButton;
@@ -1546,12 +1786,31 @@ private:
     QCheckBox* _DocumentIndexIncludeCheck;
     QLineEdit* _DocumentObsoletesEdit;
     QLineEdit* _DocumentUpdatesEdit;
-    QLabel* _DocumentNameLabel;
+    QLineEdit* _DocumentNameEdit;
     QLabel* _DocumentVersionLabel;
-    QLabel* _DocumentLangLabel;
+    QLineEdit* _DocumentLangEdit;
     QLabel* _BoilerplateLabel;
     QPushButton* _AddBoilerplateButton;
     QPushButton* _RemoveBoilerplateButton;
+    QListWidget* _BoilerplateList;
+    QLineEdit* _BoilerplateTitleEdit;
+    QPushButton* _EditBoilerplateTitleButton;
+    QLineEdit* _BoilerplateAnchorEdit;
+    QCheckBox* _BoilerplateNumberedCheck;
+    QComboBox* _BoilerplateTocCombo;
+    QCheckBox* _BoilerplateRemoveInRFC;
+    QLineEdit* _BoilerplateXmlBaseEdit;
+    QLineEdit* _BoilerplateXmlLangEdit;
+    TextEditor* _BoilerplateEdit;
+    QLabel* _BoilerplateEmptyLabel;
+    QWidget* _BoilerplateSectionsWidget;
+    QLabel* _BoilerplatePreservedLabel;
+    QPushButton* _AddBoilerplateSectionButton;
+    QPushButton* _RemoveBoilerplateSectionButton;
+    QComboBox* _CommentsPlaceCombo;
+    QTableWidget* _CommentsTable;
+    QTableWidget* _PisTable;
+    QVector<DocCommentItem> _CommentItems;
 
     QCheckBox* _TextFormatCheck;
     QCheckBox* _PdfFormatCheck;

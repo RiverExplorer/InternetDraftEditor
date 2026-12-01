@@ -140,6 +140,37 @@ QStringList BibCache::CachedAnchors(const QString& Url) const
     return QStringList();
 }
 
+QString BibCache::TargetForAnchor(const QString& Anchor) const
+{
+    for (const BibCacheEntry& Entry : _Entries) {
+        if (!Entry.Anchors.contains(Anchor)) {
+            continue;
+        }
+        QString Path = QDir(_Location).filePath(Entry.File);
+        QFile File(Path);
+        if (!File.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            return QString();
+        }
+        QXmlStreamReader Reader(&File);
+        while (!Reader.atEnd()) {
+            Reader.readNext();
+            if (!Reader.isStartElement()) {
+                continue;
+            }
+            if (Reader.name() != QStringLiteral("reference")) {
+                continue;
+            }
+            if (Reader.attributes()
+                    .value(QStringLiteral("anchor")).toString() != Anchor) {
+                continue;
+            }
+            return Reader.attributes().value(QStringLiteral("target")).toString().trimmed();
+        }
+        return QString();
+    }
+    return QString();
+}
+
 void BibCache::EnsureCached(const QStringList& Urls)
 {
     QStringList Wanted = Urls;

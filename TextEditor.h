@@ -274,6 +274,18 @@ public:
     void SetListItemAnchor(int FirstBlockPos, const QString& Anchor);
 
     /**
+     * @brief Sets the anchor on one plain paragraph (<t>).
+     *
+     * Called by the owner after it has checked the old anchor
+     * is not cited and updated the cross-references. An empty
+     * anchor clears it. The change syncs to the model through
+     * the usual TextChanged path.
+     * @param FirstBlockPos The paragraph's first block, in the editor.
+     * @param Anchor The anchor to set, empty to clear it.
+     */
+    void SetTAnchor(int FirstBlockPos, const QString& Anchor);
+
+    /**
      * @brief Sets the anchor on one contact (Bug 367).
      *
      * Called by the owner after it has checked the old anchor
@@ -345,6 +357,36 @@ public:
      * @param Attributes The item's attributes, in file order.
      */
     void ApplyListItemAttributes(
+        int FirstBlockPos,
+        const QVector<QPair<QString, QString>>& Attributes);
+
+    /**
+     * @brief Sets one attribute on one plain paragraph (<t>).
+     *
+     * The attribute is written into the paragraph's attributes
+     * on its block, so the read-back picks it up. An empty value
+     * clears it. For the anchor, the owner calls SetTAnchor
+     * instead, after checking the old anchor is not cited and
+     * updating the cross-references. Nothing is done when the
+     * block is no plain paragraph.
+     * @param FirstBlockPos The paragraph's first block, in the editor.
+     * @param Name The attribute name, e.g. "xml:base".
+     * @param Value The value to set, empty to clear it.
+     */
+    void SetTAttribute(int FirstBlockPos, const QString& Name,
+                       const QString& Value);
+
+    /**
+     * @brief Writes an attribute list onto one plain paragraph (<t>).
+     *
+     * The list is stamped onto the paragraph's block, so the
+     * read-back picks it up. One edit block, so the change is a
+     * single undo. Nothing is done when the block is no plain
+     * paragraph.
+     * @param FirstBlockPos The paragraph's first block, in the editor.
+     * @param Attributes The <t> element's attributes, in file order.
+     */
+    void ApplyTAttributes(
         int FirstBlockPos,
         const QVector<QPair<QString, QString>>& Attributes);
 
@@ -782,8 +824,9 @@ signals:
      *        "thead", "tbody", "tfoot", "tr", "td", "th"), "item"
      *        for a list item's anchor (Bug 580), "contact" for a
      *        contact's anchor (Bug 367, where FirstBlockPos is a
-     *        position inside the contact), empty for a
-     *        sourcecode or list gear (Bug 448).
+     *        position inside the contact), "t" for a plain
+     *        paragraph's anchor, empty for a sourcecode or list
+     *        gear (Bug 448).
      */
     void AnchorChangeRequested(const QString& OldAnchor,
                                const QString& NewAnchor,
@@ -961,6 +1004,21 @@ private:
      * has no sections.
      */
     void InsertInternalSectionReference();
+
+    /**
+     * @brief Picks a non-section internal target and asks the owner to cite it.
+     *
+     * The document's figures and tables in document order, by
+     * title and kind with the outline number in front when the
+     * target has one, exactly the way Section... lists sections:
+     * a QInputDialog::getItem picker, not a submenu. Sections
+     * stay under Section... and are not listed here. The picked
+     * target goes to the owner through MakeReferenceRequested
+     * (InternalSectionXrefAction), which gives it an anchor when
+     * it has none and asks the form. Nothing is picked without a
+     * document, or when the document has no non-section targets.
+     */
+    void InsertInternalTargetReference();
 
     /**
      * @brief Cites a bibliography reference, whole or in part.
@@ -1181,6 +1239,29 @@ private:
      * @param Pos The click position, in viewport coordinates.
      */
     void AddListItemOptionsActions(QMenu* Menu, const QPoint& Pos);
+
+    /**
+     * @brief Adds the "Text options" submenu when the click lands
+     *        in a plain paragraph.
+     *
+     * The submenu offers the <t> element's settable attributes,
+     * in alphabetical order: the anchor, the hang text, the
+     * indent, the keep-with-next and keep-with-previous
+     * switches, and the base address and the language. Each
+     * prompt is prefilled with the attribute's current value,
+     * or its schema default when unset (indent "0"); empty
+     * clears it, and a value equal to the schema default
+     * removes the attribute. The anchor change goes through
+     * AnchorChangeRequested with PartKind "t", so the owner
+     * refuses a cited delete and renames cross-references. pn
+     * is prep-tool assigned and is never offered. Nothing is
+     * added when the click is not in a plain paragraph: list,
+     * sourcecode, figure, table, and container blocks keep
+     * their own menus.
+     * @param Menu The menu being built.
+     * @param Pos The click position, in viewport coordinates.
+     */
+    void AddTextOptionsActions(QMenu* Menu, const QPoint& Pos);
 
     /**
      * @brief Adds the table options submenu when the click lands
