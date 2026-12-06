@@ -17,6 +17,7 @@
 #include <QApplication>
 #include <QDialog>
 #include <QFont>
+#include <QFontDatabase>
 #include <QSettings>
 
 #include "MainWindow.h"
@@ -32,7 +33,7 @@ int main(int ArgCount, char* ArgValues[])
 {
     QApplication App(ArgCount, ArgValues);
     App.setApplicationName(QStringLiteral("InternetDraftsEditor"));
-    App.setApplicationVersion(QStringLiteral("1.2.0"));
+    App.setApplicationVersion(QStringLiteral("1.3"));
     App.setOrganizationName(QStringLiteral("RiverExplorer"));
 
     // The application used to be called ProtocolDocEditor, and
@@ -55,8 +56,31 @@ int main(int ArgCount, char* ArgValues[])
         }
     }
 
-    // Font: Arial 10, like the CoOp editor.
-    App.setFont(QFont(QStringLiteral("Arial"), 10));
+    // Font: Arial 10, like the CoOp editor. Both parts are
+    // Preferences settings (Bug 451, QSettings keys
+    // app/fontFamily and app/fontSize, size range 8 to 24,
+    // defaults Arial and 10); the application display font,
+    // including the text pane, never the produced document.
+    // The stored values are checked here, so a hand-edited
+    // setting outside the range, a family that is no longer
+    // installed, or a family without the bold, italic, and
+    // bold-italic variations cannot make the application start
+    // with an unreadable or broken font.
+    QString FontFamily = QSettings().value(
+        QStringLiteral("app/fontFamily"),
+        QStringLiteral("Arial")).toString();
+    if (!QFontDatabase::families().contains(FontFamily)
+        || !MainWindow::FontFamilyHasRequiredStyles(FontFamily)) {
+        FontFamily = QStringLiteral("Arial");
+    }
+    int FontSize =
+        QSettings().value(QStringLiteral("app/fontSize"), 10).toInt();
+    if (FontSize < 8) {
+        FontSize = 8;
+    } else if (FontSize > 24) {
+        FontSize = 24;
+    }
+    App.setFont(QFont(FontFamily, FontSize));
 
     // Dark theme, the same palette as the CoOp editor (from
     // RiverExplorer.games, via colorkit.co):

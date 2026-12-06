@@ -23,11 +23,11 @@
 #include <QStringList>
 
 /**
- * @brief The result of validating one file.
+ * @brief The result of validating one file or text.
  */
 struct DocValidationResult
 {
-    bool Valid = false;   ///< True when the file parsed and matched the schema.
+    bool Valid = false;   ///< True when the text parsed and matched the schema.
     bool Checked = false; ///< True when validation actually ran.
     QStringList Errors;   ///< One line per problem found.
 };
@@ -43,5 +43,25 @@ struct DocValidationResult
  *       schema would not load) and Errors says why.
  */
 DocValidationResult ValidateRfcXml(const QString& XmlPath, const QString& SchemaPath);
+
+/**
+ * @brief Validates an XML text against a RelaxNG schema (Bug 449).
+ *
+ * The same check as ValidateRfcXml, but the document comes from
+ * a string in memory instead of a file, so an edited XML tab can
+ * be validated before it is applied. The text is parsed with
+ * xmlReadMemory under the same flags (no network, errors
+ * suppressed and reported from the last-error record), and the
+ * schema check is the shared tail of the file form. The error
+ * line numbers are lines of the given text.
+ * @param XmlText The XML text to validate.
+ * @param SchemaPath The RelaxNG schema file (.rng).
+ * @return The result: whether the text matched, and the problems.
+ * @note The Errors list may hold warnings even when Valid is true;
+ *       the verdict is Valid, not the list. When Checked is false,
+ *       validation did not run (the text would not parse, or the
+ *       schema would not load) and Errors says why.
+ */
+DocValidationResult ValidateRfcXmlText(const QString& XmlText, const QString& SchemaPath);
 
 #endif // DOCEDITOR_DOCVALIDATOR_H

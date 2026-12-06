@@ -16,10 +16,12 @@
 #include "SpellChecker.h"
 #include "SpellHighlighter.h"
 
+#include <cmath>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 
 #include <QAction>
+#include <QApplication>
 #include <QBrush>
 #include <QCheckBox>
 #include <QColor>
@@ -46,13 +48,19 @@
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollBar>
+#include <QScrollArea>
 #include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QStringList>
+#include <QSvgRenderer>
+#include <QSvgWidget>
 #include <QTabWidget>
 #include <QTextBlock>
 #include <QTextCursor>
@@ -327,6 +335,17 @@ const int DocContainerGroupProperty = QTextFormat::UserProperty + 23;
  * never leak onto another paragraph.
  */
 const int DocTProperty = QTextFormat::UserProperty + 24;
+
+/**
+ * @brief Character-format property marking the SVG view marker.
+ *
+ * The value is "svgview". The marker is the inline "[View SVG]"
+ * control at the end of a figure's first block (Bug 419 v4):
+ * display only, like the option marker. The read-back drops
+ * the label, and the figure's SVG version lives in the block
+ * properties, never here.
+ */
+const int DocSvgViewMarkerProperty = QTextFormat::UserProperty + 25;
 
 /**
  * @brief True when a block is one line of a sourcecode element.
@@ -1290,17 +1309,20 @@ static bool FragmentNodeFromXml(const QString& Xml, xmlNodePtr& Node)
 }
 
 /**
- * @brief Parses an XML fragment into its top-level elements (Bug 520).
+ * @brief Parses an XML fragment into its top-level elements (Bugs 520, 449).
  *
  * The text is wrapped in a <fragment> root and parsed, so a pane
  * holding several top-level elements (paragraphs, lists, sections)
- * parses as one document. Only element children are returned; the
- * whitespace between them (from the pane's pretty-printing) is
- * skipped. Each returned node is a deep copy the caller owns.
- * On a parse error the message and its line (in the pane's own
- * lines, the wrapper line removed) are returned instead.
+ * parses as one document. Element children are returned, and so
+ * are comment children (Bug 449): a body-level comment the pane
+ * shows must survive the apply, and SetBodyNodes already handles
+ * comment nodes. The whitespace between them (from the pane's
+ * pretty-printing) is skipped. Each returned node is a deep copy
+ * the caller owns. On a parse error the message and its line (in
+ * the pane's own lines, the wrapper line removed) are returned
+ * instead.
  * @param Xml The fragment text.
- * @param Nodes Receives the owned element nodes, in order.
+ * @param Nodes Receives the owned element and comment nodes, in order.
  * @param Error Receives the parse error, with its line, on failure.
  * @return True when the fragment parsed.
  */
@@ -1347,7 +1369,8 @@ static bool ParseXmlFragment(const QString& Xml, QVector<xmlNodePtr>& Nodes,
     if (Root != nullptr) {
         for (xmlNodePtr Child = Root->children; Child != nullptr;
              Child = Child->next) {
-            if (Child->type == XML_ELEMENT_NODE) {
+            if (Child->type == XML_ELEMENT_NODE ||
+                Child->type == XML_COMMENT_NODE) {
                 Nodes.append(xmlCopyNode(Child, 1));
             }
         }
@@ -2603,6 +2626,28 @@ static bool NodeIsBlank(xmlNodePtr Node)
 }
 
 /**
+ * @brief Counts one glyph in a marker run's text.
+ *
+ * Two consecutive identical markers carry identical formats, so Qt
+ * merges them into one fragment holding both glyphs (Bug 606), and
+ * the save sees one MarkerRun for both. Counting the glyphs is how
+ * the save knows how many elements the run stands for.
+ * @param Text The marker run's text.
+ * @param Glyph The glyph to count.
+ * @return How many times the glyph appears in the text.
+ */
+static int CountGlyph(const QString& Text, QChar Glyph)
+{
+    int Count = 0;
+    for (QChar Ch : Text) {
+        if (Ch == Glyph) {
+            ++Count;
+        }
+    }
+    return Count;
+}
+
+/**
  * @brief Builds node children from events, consuming through the
  *        matching close.
  *
@@ -2614,7 +2659,11 @@ static bool NodeIsBlank(xmlNodePtr Node)
  * item is edited via Edit index entry, not in place).
  * Characters typed into a Break or Vertical Space marker
  * come out as plain text after the marker, so nothing typed is
- * lost. Adjacent text joins into one text node.
+ * lost. Adjacent text joins into one text node. (Bug 606: one
+ * MarkerRun can stand for more than one element, because two
+ * consecutive identical markers merge into one fragment; the
+ * extra elements are written after the first, before any
+ * stray text.)
  * @param Events The events.
  * @param Pos The next event to read; advanced past the events used.
  * @param Parent The node gaining the children.
@@ -2685,28 +2734,71 @@ static void BuildNodeRuns(const QVector<DocEvent>& Events, int& Pos,
         xmlNodePtr Run = NewNode(Name.constData());
         SetNodeAttributes(Run, Event.Tag.Attributes);
         QString Stray;
+        // Bug 606: one MarkerRun can stand for more than one
+        // element. Two consecutive identical markers carry
+        // identical formats, so Qt merges them into one fragment
+        // holding both glyphs, and the save sees one run for
+        // both. The extra elements are written after Run below,
+        // in order, before any stray text.
+        int ExtraCount = 0;
+        QStringList ExtraBlankLines;
         if (Event.Tag.Name == QLatin1String("br")) {
+            int Glyphs = CountGlyph(Event.Text, BreakGlyph);
+            if (Glyphs > 1) {
+                ExtraCount = Glyphs - 1;
+            }
             for (QChar Ch : Event.Text) {
                 if (Ch != BreakGlyph) {
                     Stray += Ch;
                 }
             }
         } else if (Event.Tag.Name == QLatin1String("vspace")) {
-            QString Digits;
+            // Bug 606: the digits after each glyph are that
+            // space's blank-line count. Two identical spaces
+            // merge into one fragment ("...3...3"), so reading
+            // all the digits as one number would write a single
+            // space with blankLines 33. Split the run at each
+            // glyph: the first segment's digits go on Run, the
+            // rest become extra spaces below. Digits typed before
+            // the first glyph belong to the first segment, as
+            // they did when the run held one space.
+            QStringList Segments;
+            QString CurrentDigits;
+            bool SeenGlyph = false;
             for (QChar Ch : Event.Text) {
                 if (Ch == VspaceGlyph) {
-                    // The glyph itself.
+                    if (SeenGlyph) {
+                        Segments.append(CurrentDigits);
+                        CurrentDigits.clear();
+                    }
+                    SeenGlyph = true;
                 } else if (Ch.isDigit()) {
-                    Digits += Ch;
+                    CurrentDigits += Ch;
                 } else {
                     Stray += Ch;
                 }
             }
-            if (!Digits.isEmpty()) {
+            Segments.append(CurrentDigits);
+            if (!Segments.first().isEmpty()) {
                 DocDocument::SetNodeAttribute(
-                    Run, "blankLines", QString::number(Digits.toInt()));
+                    Run, "blankLines",
+                    QString::number(Segments.first().toInt()));
+            }
+            ExtraCount = Segments.size() - 1;
+            for (int i = 1; i < Segments.size(); ++i) {
+                ExtraBlankLines.append(Segments.at(i));
             }
         } else if (Event.Tag.Name == QLatin1String("iref")) {
+            // Bug 606: two identical index entries merge into one
+            // fragment holding two glyphs, so the same counting
+            // as a break applies (Bug 503 made the marker a
+            // single glyph, so there is no item text to count).
+            // The item is the same for both, since identical
+            // markers are what merge.
+            int Glyphs = CountGlyph(Event.Text, IrefGlyph);
+            if (Glyphs > 1) {
+                ExtraCount = Glyphs - 1;
+            }
             // Bug 503: the marker is a glyph (the circled i), so
             // the item comes from the stored attributes, not the
             // marker text. This keeps the save right whatever
@@ -2751,6 +2843,25 @@ static void BuildNodeRuns(const QVector<DocEvent>& Events, int& Pos,
             }
         }
         xmlAddChild(Parent, Run);
+        // Bug 606: a merged run stands for more than one element.
+        // Write the extra ones now, in order, before any stray
+        // text. Each extra carries the same stored attributes as
+        // Run; a vertical space takes its own segment's digits
+        // as its blank-line count (an empty segment keeps the
+        // stored blankLines, as Run does when its digits are
+        // empty).
+        for (int i = 0; i < ExtraCount; ++i) {
+            xmlNodePtr Extra = NewNode(Name.constData());
+            SetNodeAttributes(Extra, Event.Tag.Attributes);
+            if (Event.Tag.Name == QLatin1String("vspace") &&
+                i < ExtraBlankLines.size() &&
+                !ExtraBlankLines.at(i).isEmpty()) {
+                DocDocument::SetNodeAttribute(
+                    Extra, "blankLines",
+                    QString::number(ExtraBlankLines.at(i).toInt()));
+            }
+            xmlAddChild(Parent, Extra);
+        }
         if (!Stray.isEmpty()) {
             AddTextChild(Parent, Stray);
         }
@@ -2760,6 +2871,10 @@ static void BuildNodeRuns(const QVector<DocEvent>& Events, int& Pos,
 // SrcPlaceholderText is defined with the placeholder code
 // below; it is declared here for the read-back below.
 static QString SrcPlaceholderText(const QString& Src);
+
+// SvgViewMarkerText is defined with the marker code below;
+// it is declared here for the read-back below.
+static QString SvgViewMarkerText();
 
 /**
  * @brief Appends one block's runs as events, in fragment order.
@@ -2817,6 +2932,19 @@ static void AppendBlockEvents(QVector<DocEvent>& Events,
             // format still reads back.
             QString Kept = Text;
             Kept.remove(OptionGlyph);
+            if (!Kept.isEmpty()) {
+                DocEvent Event;
+                Event.EventKind = DocEvent::Kind::TextRun;
+                Event.Text = Kept;
+                Events.append(Event);
+            }
+        } else if (Format.property(DocSvgViewMarkerProperty).isValid()) {
+            // An SVG view marker is display only: it converts
+            // to no run. Only the label itself is dropped,
+            // so text typed beside it that took its format
+            // still reads back.
+            QString Kept = Text;
+            Kept.remove(SvgViewMarkerText());
             if (!Kept.isEmpty()) {
                 DocEvent Event;
                 Event.EventKind = DocEvent::Kind::TextRun;
@@ -3660,6 +3788,54 @@ static QVector<QTextBlock> FigureRegionBlocks(const QTextBlock& AnyBlock)
 }
 
 /**
+ * @brief True when a figure has an SVG version (Bug 419 v4).
+ *
+ * Any version counts, whether it is the version showing or
+ * not: the inline "[View SVG]" control shows the first SVG
+ * version when the ASCII version is showing.
+ * @param Block A block of the figure.
+ * @return True when any version of the figure is SVG.
+ */
+static bool FigureHasSvgVersion(const QTextBlock& Block)
+{
+    xmlNodePtr FigureNode = nullptr;
+    int Visible = 0;
+    if (!FigurePayloadOf(Block, FigureNode, Visible)) {
+        return false;
+    }
+    QVector<xmlNodePtr> Versions = FigureVersionNodes(FigureNode);
+    bool HasSvg = false;
+    for (xmlNodePtr Version : Versions) {
+        if (ArtworkNodeIsSvg(Version)) {
+            HasSvg = true;
+            break;
+        }
+    }
+    xmlFreeNode(FigureNode);
+    return HasSvg;
+}
+
+/**
+ * @brief Returns the block that carries a figure's SVG view
+ *        marker (Bug 419 v4).
+ *
+ * The marker sits at the end of the figure's first block
+ * in its region: the caption block (the <name> title line)
+ * when the figure has one, else the first artwork line.
+ * @param AnyBlock Any block of the figure region.
+ * @return The region's first block, or an invalid block
+ *         when the block is no figure block.
+ */
+static QTextBlock FigureSvgMarkerBlock(const QTextBlock& AnyBlock)
+{
+    QVector<QTextBlock> Region = FigureRegionBlocks(AnyBlock);
+    if (Region.isEmpty()) {
+        return QTextBlock();
+    }
+    return Region.first();
+}
+
+/**
  * @brief True when the cursor's block, or any block its
  *        selection touches, is a figure block.
  * @param Document The document.
@@ -3750,6 +3926,32 @@ static void DetachBlockFromList(QTextDocument* Document,
     // it with none.
     Format.setBottomMargin(ParagraphGap(Document));
     At.setBlockFormat(Format);
+}
+
+/**
+ * @brief Makes the cursor's block a genuinely plain paragraph.
+ *
+ * DetachBlockFromList clears the list, sourcecode, figure, and
+ * table claims, but a block split off a container keeps its
+ * container claim, and any block keeps its <t> attributes, so
+ * both are cleared here too: an empty paragraph carrying an
+ * anchor would be kept on save as a second cross-reference
+ * target, and an empty paragraph carrying a container claim
+ * would still be an aside or blockquote (Bug 603). The block
+ * takes the paragraph spacing back, and typing in it is plain
+ * text.
+ * @param Cursor The cursor, in the block to make plain.
+ */
+static void MakeBlockPlain(QTextCursor& Cursor)
+{
+    DetachBlockFromList(Cursor.document(), Cursor.block());
+    QTextBlockFormat Format = Cursor.blockFormat();
+    Format.clearProperty(DocContainerKindProperty);
+    Format.clearProperty(DocContainerProperty);
+    Format.clearProperty(DocContainerGroupProperty);
+    Format.clearProperty(DocTProperty);
+    Cursor.setBlockFormat(Format);
+    Cursor.setCharFormat(QTextCharFormat());
 }
 
 /**
@@ -4235,6 +4437,9 @@ private:
                 }
                 if (Fragment.charFormat()
                         .property(DocOptionMarkerProperty)
+                        .isValid() ||
+                    Fragment.charFormat()
+                        .property(DocSvgViewMarkerProperty)
                         .isValid()) {
                     continue;
                 }
@@ -4378,6 +4583,15 @@ static QString CodeTextOf(const QTextBlock& Block)
                 continue;
             }
         }
+        if (Format.property(DocSvgViewMarkerProperty).isValid()) {
+            // An SVG view marker is display only: only the
+            // label itself is dropped, so text typed beside
+            // it that took its format still reads back.
+            Piece.remove(SvgViewMarkerText());
+            if (Piece.isEmpty()) {
+                continue;
+            }
+        }
         if (Format.property(DocSrcPlaceholderProperty).isValid()) {
             // A src placeholder is display only: only the
             // placeholder text itself is dropped, so text typed
@@ -4438,6 +4652,15 @@ static QString SelectedCodeTextOf(const QTextBlock& Block, int Start, int End)
             // character itself is dropped, so text typed beside
             // it that took its format still reads back.
             Piece.remove(OptionGlyph);
+            if (Piece.isEmpty()) {
+                continue;
+            }
+        }
+        if (Format.property(DocSvgViewMarkerProperty).isValid()) {
+            // An SVG view marker is display only: only the
+            // label itself is dropped, so text typed beside
+            // it that took its format still reads back.
+            Piece.remove(SvgViewMarkerText());
             if (Piece.isEmpty()) {
                 continue;
             }
@@ -4840,6 +5063,39 @@ static void InsertTableNode(QTextCursor& Cursor, xmlNodePtr TableNode)
 }
 
 /**
+ * @brief True when a table cell holds no text beyond its display gear (Bug 605).
+ *
+ * The gear is display only, so it is stripped before the check:
+ * a cell holding only gears and whitespace is blank. The save
+ * uses this to tell a grid cell no cell covers - a short row's
+ * padding - from a real cell, and the span refusal uses it to
+ * tell whether merging over a neighbour would eat its text.
+ * @param Cell The cell.
+ * @return True when every block of the cell is blank.
+ */
+static bool TableCellIsBlank(const QTextTableCell& Cell)
+{
+    if (!Cell.isValid()) {
+        return true;
+    }
+    QTextBlock First = Cell.firstCursorPosition().block();
+    QTextBlock Last = Cell.lastCursorPosition().block();
+    for (QTextBlock CellBlock = First; CellBlock.isValid();
+         CellBlock = CellBlock.next()) {
+        QString Text = CellBlock.text();
+        Text.remove(OptionGlyph);
+        Text.remove(SvgViewMarkerText());
+        if (!Text.trimmed().isEmpty()) {
+            return false;
+        }
+        if (CellBlock == Last) {
+            break;
+        }
+    }
+    return true;
+}
+
+/**
  * @brief Reads a table frame back into the model, with its caption.
  *
  * The caption comes from the caller: it lives in the caption
@@ -4930,6 +5186,18 @@ static xmlNodePtr TableFromFrame(QTextTable* Frame, xmlNodePtr CaptionNode)
             Seen.insert(FirstPos);
             xmlNodePtr CellNode = nullptr;
             QTextBlock CellFirst = Cell.firstCursorPosition().block();
+            // Bug 605: a grid cell no cell covers holds no cell
+            // map and no content: it is a short row's padding,
+            // not a cell the file had, so it writes nothing. A
+            // cell the user typed into has content and still
+            // writes, as a fresh cell; a real empty cell carries
+            // a cell map, so it writes too.
+            if (!CellFirst.blockFormat()
+                     .property(DocTableCellProperty)
+                     .isValid() &&
+                TableCellIsBlank(Cell)) {
+                continue;
+            }
             if (!TableCellFromVariant(
                     CellFirst.blockFormat().property(DocTableCellProperty),
                     CellNode)) {
@@ -6211,6 +6479,38 @@ static QTextCharFormat FormatForOptionMarker(
 }
 
 /**
+ * @brief The label of the inline SVG view marker (Bug 419 v4).
+ *
+ * The leading space separates it from the caption or artwork
+ * text, and the brackets make it read as a button or tag.
+ * @return The marker label.
+ */
+static QString SvgViewMarkerText()
+{
+    return QStringLiteral(" [View SVG]");
+}
+
+/**
+ * @brief Builds a fresh character format for the SVG view marker.
+ *
+ * The marker reads as a link: underlined, in the palette
+ * link colour. Only the marker property and the hover text
+ * are set.
+ * @return The format.
+ */
+static QTextCharFormat FormatForSvgViewMarker()
+{
+    QTextCharFormat Format;
+    Format.setFontUnderline(true);
+    Format.setForeground(QApplication::palette().link());
+    Format.setProperty(DocSvgViewMarkerProperty,
+                       QStringLiteral("svgview"));
+    Format.setToolTip(
+        QStringLiteral("View the SVG version of this figure."));
+    return Format;
+}
+
+/**
  * @brief Builds a fresh character format for a list option marker
  *        (Bug 464).
  *
@@ -6369,6 +6669,33 @@ static bool HasOptionMarkerAt(QTextDocument* Document, int Pos)
             Pos < Fragment.position() + Fragment.length()) {
             return Fragment.charFormat()
                 .property(DocOptionMarkerProperty)
+                .isValid();
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief True when the character at a position is an SVG view marker.
+ * @param Document The document.
+ * @param Pos The character position.
+ * @return True when the character carries the marker property.
+ */
+static bool HasSvgViewMarkerAt(QTextDocument* Document, int Pos)
+{
+    if (Pos < 0) {
+        return false;
+    }
+    QTextBlock Block = Document->findBlock(Pos);
+    if (!Block.isValid()) {
+        return false;
+    }
+    for (QTextBlock::iterator It = Block.begin(); !It.atEnd(); ++It) {
+        QTextFragment Fragment = It.fragment();
+        if (Pos >= Fragment.position() &&
+            Pos < Fragment.position() + Fragment.length()) {
+            return Fragment.charFormat()
+                .property(DocSvgViewMarkerProperty)
                 .isValid();
         }
     }
@@ -6775,6 +7102,40 @@ static bool SelectionCoversSrcPlaceholder(QTextDocument* Document,
 }
 
 /**
+ * @brief True when a cursor's selection covers an SVG view marker.
+ * @param Document The document.
+ * @param Cursor The cursor or selection.
+ * @return True when any covered character is marker text.
+ */
+static bool SelectionCoversSvgViewMarker(QTextDocument* Document,
+                                         const QTextCursor& Cursor)
+{
+    if (!Cursor.hasSelection()) {
+        return false;
+    }
+    int Start = Cursor.selectionStart();
+    int End = Cursor.selectionEnd();
+    QTextBlock Block = Document->findBlock(Start);
+    while (Block.isValid() && Block.position() < End) {
+        for (QTextBlock::iterator It = Block.begin(); !It.atEnd(); ++It) {
+            QTextFragment Fragment = It.fragment();
+            int FragStart = Fragment.position();
+            int FragEnd = FragStart + Fragment.length();
+            if (FragEnd <= Start || FragStart >= End) {
+                continue;
+            }
+            if (Fragment.charFormat()
+                    .property(DocSvgViewMarkerProperty)
+                    .isValid()) {
+                return true;
+            }
+        }
+        Block = Block.next();
+    }
+    return false;
+}
+
+/**
  * @brief Deletes a selection except for the display marks in it.
  *
  * The option markers and the src placeholder text cannot be
@@ -6812,6 +7173,22 @@ static void RemoveSelectionKeepingDisplayMarks(QTextCursor& Cursor)
                     int Pos = Fragment.position() + i;
                     if (Pos >= Start && Pos < End) {
                         Kept.append(Pos);
+                    }
+                }
+            }
+            if (Fragment.charFormat()
+                    .property(DocSvgViewMarkerProperty)
+                    .isValid()) {
+                // Only the label itself is kept: text typed
+                // beside it that took its format is real
+                // text, and the deletion takes it.
+                int At = Text.indexOf(SvgViewMarkerText());
+                if (At >= 0) {
+                    for (int i = 0; i < SvgViewMarkerText().size(); ++i) {
+                        int Pos = Fragment.position() + At + i;
+                        if (Pos >= Start && Pos < End) {
+                            Kept.append(Pos);
+                        }
                     }
                 }
             }
@@ -7192,6 +7569,75 @@ static QVector<QTextBlock> ListItemBlocks(const QTextBlock& Clicked)
 }
 
 /**
+ * @brief The last block of the block run a block belongs to (Bug 603).
+ *
+ * The run is the element the block is part of: a figure region
+ * (its blocks share a kind and a group), a sourcecode element
+ * (consecutive lines with the same source attributes), an aside
+ * or blockquote (consecutive blocks with the same kind and
+ * group), or a list (consecutive items of the same list,
+ * stepping over blank plain blocks between items, which do not
+ * split the list). A plain paragraph, and a table block, belong
+ * to no run: a table is exited by its frame, not by a run, so
+ * this answers invalid for both.
+ * @param Block A block of the run.
+ * @return The run's last block, or invalid when the block is in
+ *         no run.
+ */
+static QTextBlock LastBlockOfRun(const QTextBlock& Block)
+{
+    if (IsFigureBlock(Block)) {
+        return FigureRegionBlocks(Block).last();
+    }
+    if (IsSourceCodeBlock(Block)) {
+        QVariant Value =
+            Block.blockFormat().property(DocSourceProperty);
+        QTextBlock Last = Block;
+        while (Last.next().isValid() && IsSourceCodeBlock(Last.next()) &&
+               Last.next().blockFormat().property(DocSourceProperty) ==
+                   Value) {
+            Last = Last.next();
+        }
+        return Last;
+    }
+    if (IsContainerBlock(Block)) {
+        QString Kind = ContainerKindOf(Block);
+        int Group = Block.blockFormat()
+                        .property(DocContainerGroupProperty)
+                        .toInt();
+        QTextBlock Last = Block;
+        while (Last.next().isValid() && IsContainerBlock(Last.next()) &&
+               ContainerKindOf(Last.next()) == Kind &&
+               Last.next().blockFormat()
+                       .property(DocContainerGroupProperty)
+                       .toInt() == Group) {
+            Last = Last.next();
+        }
+        return Last;
+    }
+    if (IsListBlock(Block)) {
+        // The next non-blank block, stepping over blank lines
+        // between items, which do not split the list.
+        auto NextNonBlank = [](const QTextBlock& From) {
+            QTextBlock Next = From.next();
+            while (Next.isValid() && IsBlankPlainBlock(Next)) {
+                Next = Next.next();
+            }
+            return Next;
+        };
+        QTextBlock Last = Block;
+        QTextBlock Next = NextNonBlank(Last);
+        while (Next.isValid() && IsListBlock(Next) &&
+               SameListAs(Next, Block)) {
+            Last = Next;
+            Next = NextNonBlank(Last);
+        }
+        return Last;
+    }
+    return QTextBlock();
+}
+
+/**
  * @brief Schedules the empty-sourcecode cleanup after a deletion key.
  *
  * The key has not landed yet when the filter runs, so the check
@@ -7548,7 +7994,8 @@ void DocTextEdit::insertFromMimeData(const QMimeData* Source)
     }
     if (textCursor().hasSelection() &&
         (SelectionCoversOptionMarker(document(), textCursor()) ||
-         SelectionCoversSrcPlaceholder(document(), textCursor()))) {
+         SelectionCoversSrcPlaceholder(document(), textCursor()) ||
+         SelectionCoversSvgViewMarker(document(), textCursor()))) {
         // A paste replaces the selection, but the marks in
         // it cannot be deleted: take the text, keep the
         // marks, and paste at the collapsed cursor.
@@ -7861,11 +8308,19 @@ QMimeData* DocTextEdit::createMimeDataFromSelection() const
             Text.remove(OptionGlyph);
             Data->setText(Text);
         }
+        if (Text.contains(SvgViewMarkerText())) {
+            Text.remove(SvgViewMarkerText());
+            Data->setText(Text);
+        }
     }
     if (Data->hasHtml()) {
         QString Html = Data->html();
         if (Html.contains(OptionGlyph)) {
             Html.remove(OptionGlyph);
+            Data->setHtml(Html);
+        }
+        if (Html.contains(SvgViewMarkerText())) {
+            Html.remove(SvgViewMarkerText());
             Data->setHtml(Html);
         }
     }
@@ -8715,6 +9170,9 @@ static void ReplaceLinkEntry(QTextDocument* Document, int Start, int End,
             }
             if (Fragment.charFormat()
                     .property(DocOptionMarkerProperty)
+                    .isValid() ||
+                Fragment.charFormat()
+                    .property(DocSvgViewMarkerProperty)
                     .isValid()) {
                 continue;
             }
@@ -8931,7 +9389,8 @@ static ContactAddressValues ContactAddressValuesAt(QTextDocument* Document,
             continue;
         }
         QTextCharFormat Format = Fragment.charFormat();
-        if (Format.property(DocOptionMarkerProperty).isValid()) {
+        if (Format.property(DocOptionMarkerProperty).isValid() ||
+            Format.property(DocSvgViewMarkerProperty).isValid()) {
             continue;
         }
         if (Format.property(DocMarkerProperty).isValid()) {
@@ -9251,7 +9710,8 @@ static void ApplyContactAddress(QTextDocument* Document, int ContactStart,
             continue;
         }
         QTextCharFormat Format = Fragment.charFormat();
-        if (Format.property(DocOptionMarkerProperty).isValid()) {
+        if (Format.property(DocOptionMarkerProperty).isValid() ||
+            Format.property(DocSvgViewMarkerProperty).isValid()) {
             continue;
         }
         // A marker run (a comment) and any unmodeled element
@@ -9609,13 +10069,20 @@ static QTextCharFormat LinkFormatForSelection(QTextDocument* Document,
     return LinkFormat;
 }
 
+// Bug 447: the full-document view is shared by every text
+// editor pane, so switching sections or editors does not reset
+// it. It starts off, and opening a different document turns it
+// off again (TextEditor::ResetFullDocumentView).
+bool TextEditor::_FullDocumentView = false;
+
 TextEditor::TextEditor(QWidget* Parent)
     : QWidget(Parent)
     , _Tabs(nullptr)
     , _TextEdit(nullptr)
     , _XmlEdit(nullptr)
     , _XmlPage(nullptr)
-    , _XmlReadOnlyCheck(nullptr)
+    , _XmlEditCheck(nullptr)
+    , _XmlFullDocumentCheck(nullptr)
     , _XmlPreservedNote(nullptr)
     , _XmlDirty(false)
     , _AllowSubsections(false)
@@ -9666,25 +10133,50 @@ TextEditor::TextEditor(QWidget* Parent)
     connect(_XmlEdit, &QPlainTextEdit::textChanged,
             this, &TextEditor::OnXmlTextChanged);
 
-    // Bug 520: the XML tab carries a Read-only checkbox at the
-    // top, checked by default. Unchecking it makes the pane
-    // editable, so XML can be pasted and edited directly instead
-    // of hand-editing the file outside the editor.
-    _XmlReadOnlyCheck = new QCheckBox(tr("Read-only"), this);
-    _XmlReadOnlyCheck->setChecked(true);
-    _XmlReadOnlyCheck->setToolTip(
-        tr("Uncheck to edit the XML directly. Re-checking applies "
-           "the edits: the XML is re-parsed and the text rebuilt "
-           "from it. A parse error keeps the box unchecked so the "
-           "XML can be fixed, and the document is untouched."));
-    connect(_XmlReadOnlyCheck, &QCheckBox::toggled,
-            this, &TextEditor::OnXmlReadOnlyToggled);
+    // Bug 449: the XML tab carries an "Edit XML" checkbox at the
+    // top, in the slot the old "Read-only" box held, unchecked
+    // by default. Checking it makes the pane editable, so XML
+    // can be pasted and edited directly instead of hand-editing
+    // the file outside the editor. The box replaces the old
+    // double negative: one checkbox, one meaning, checked means
+    // editing. Unchecking it applies the edits: the XML is
+    // validated against the v3 schema and the text rebuilt from
+    // it (per-section view) or the whole document reloaded
+    // (full-document view).
+    _XmlEditCheck = new QCheckBox(tr("Edit XML"), this);
+    _XmlEditCheck->setChecked(false);
+    _XmlEditCheck->setToolTip(
+        tr("Check to edit the XML directly. Unchecking applies "
+           "the edits: the XML is validated against the v3 "
+           "schema and the text rebuilt from it. A validation "
+           "failure keeps the box checked so the XML can be "
+           "fixed, and the document is untouched."));
+    connect(_XmlEditCheck, &QCheckBox::toggled,
+            this, &TextEditor::OnXmlEditToggled);
+    // Bug 447: the XML tab carries a "View full document"
+    // checkbox in the top row, after Edit XML. When it is
+    // checked the pane shows the whole document instead of
+    // only the section or abstract being edited. The choice
+    // is shared by every text editor pane (the static
+    // _FullDocumentView), so it survives switching sections
+    // and switching editors, and resets only when a different
+    // document is opened.
+    _XmlFullDocumentCheck = new QCheckBox(tr("View full document"), this);
+    _XmlFullDocumentCheck->setChecked(_FullDocumentView);
+    _XmlFullDocumentCheck->setToolTip(
+        tr("Show the whole document in the XML tab, instead of "
+           "only this section. The pane can be edited in the "
+           "full view too: checking Edit XML edits the "
+           "document shown."));
+    connect(_XmlFullDocumentCheck, &QCheckBox::toggled,
+            this, &TextEditor::OnXmlFullDocumentToggled);
     _XmlPreservedNote = new QLabel(this);
     _XmlPreservedNote->setVisible(false);
     _XmlPage = new QWidget(this);
     QVBoxLayout* XmlLayout = new QVBoxLayout(_XmlPage);
     QHBoxLayout* XmlTopRow = new QHBoxLayout();
-    XmlTopRow->addWidget(_XmlReadOnlyCheck);
+    XmlTopRow->addWidget(_XmlEditCheck);
+    XmlTopRow->addWidget(_XmlFullDocumentCheck);
     XmlTopRow->addWidget(_XmlPreservedNote);
     XmlTopRow->addStretch();
     XmlLayout->addLayout(XmlTopRow);
@@ -9717,7 +10209,9 @@ TextEditor::TextEditor(QWidget* Parent)
     // cursor is in, and pressing the button again stops the
     // block. Until a
     // kind is picked, pressing the button opens the menu: it
-    // has no default (Bug 444). The menu holds a figure and
+    // has no default (Bug 444). The menu holds the Blocks exit
+    // first - it pulls the cursor out of the block it is in,
+    // into a plain paragraph after it - then a figure and
     // source code, plus the Comment insert, which is a one-shot
     // action rather than a block kind. A bare ASCII-art block
     // is no longer offered: a figure with no caption renders
@@ -9729,6 +10223,9 @@ TextEditor::TextEditor(QWidget* Parent)
     _BlocksButton->setToolTip(
         tr("Start or stop a block; the menu picks which kind of block."));
     QMenu* BlockMenu = new QMenu(this);
+    _ExitBlockAction = BlockMenu->addAction(tr("Blocks"));
+    connect(_ExitBlockAction, &QAction::triggered, this,
+            &TextEditor::ExitBlock);
     QAction* CommentAction = BlockMenu->addAction(tr("Comment"));
     connect(CommentAction, &QAction::triggered, this,
             &TextEditor::InsertComment);
@@ -10001,6 +10498,34 @@ bool TextEditor::eventFilter(QObject* Watched, QEvent* Event)
         // and cursorForPosition takes viewport coordinates.
         QMouseEvent* Mouse = static_cast<QMouseEvent*>(Event);
         if (Mouse->button() == Qt::LeftButton &&
+            Mouse->modifiers() == Qt::NoModifier) {
+            // Bug 419 v4: a plain click on the inline
+            // "[View SVG]" control opens the figure's SVG
+            // version. The press is swallowed, so the click
+            // does not also move the cursor. A click past
+            // the marker, or on figure text, is not on the
+            // marker and edits normally.
+            QTextCursor At = _TextEdit->cursorForPosition(Mouse->pos());
+            int ClickPos = At.position();
+            QTextBlock ClickBlock = At.block();
+            for (QTextBlock::iterator It = ClickBlock.begin();
+                 !It.atEnd(); ++It) {
+                QTextFragment Fragment = It.fragment();
+                if (ClickPos >= Fragment.position() &&
+                    ClickPos < Fragment.position() + Fragment.length() &&
+                    Fragment.charFormat()
+                        .property(DocSvgViewMarkerProperty)
+                        .isValid()) {
+                    QVector<QTextBlock> Region =
+                        FigureRegionBlocks(ClickBlock);
+                    if (!Region.isEmpty()) {
+                        ViewSvgVersionForFigure(Region.first().position());
+                    }
+                    return true;
+                }
+            }
+        }
+        if (Mouse->button() == Qt::LeftButton &&
             (Mouse->modifiers() & Qt::ControlModifier)) {
             QTextCursor At = _TextEdit->cursorForPosition(Mouse->pos());
             int Start = 0, End = 0;
@@ -10021,6 +10546,15 @@ bool TextEditor::eventFilter(QObject* Watched, QEvent* Event)
         return QWidget::eventFilter(Watched, Event);
     }
     if (Watched != _TextEdit || Event->type() != QEvent::KeyPress) {
+        return QWidget::eventFilter(Watched, Event);
+    }
+    // Bug 436: a published draft is read-only. The branches
+    // below edit the document themselves (they delete, insert,
+    // and reformat ahead of the edit), so they must not run
+    // while locked: fall through to the edit, which ignores
+    // editing keys while read-only and still moves the cursor,
+    // selects, and copies.
+    if (_TextEdit->isReadOnly()) {
         return QWidget::eventFilter(Watched, Event);
     }
     QKeyEvent* Key = static_cast<QKeyEvent*>(Event);
@@ -10099,7 +10633,9 @@ bool TextEditor::eventFilter(QObject* Watched, QEvent* Event)
             (SelectionCoversOptionMarker(_TextEdit->document(),
                                          Cursor) ||
              SelectionCoversSrcPlaceholder(_TextEdit->document(),
-                                           Cursor))) {
+                                           Cursor) ||
+             SelectionCoversSvgViewMarker(_TextEdit->document(),
+                                          Cursor))) {
             if (ShiftOnly && Code == Qt::Key_Delete) {
                 // Shift+Delete cuts: copy first, as Cut does.
                 _TextEdit->copy();
@@ -10128,20 +10664,26 @@ bool TextEditor::eventFilter(QObject* Watched, QEvent* Event)
                 TakesMarker = SelectionCoversOptionMarker(
                     _TextEdit->document(), WordProbe) ||
                     SelectionCoversSrcPlaceholder(_TextEdit->document(),
-                                                  WordProbe);
+                                                  WordProbe) ||
+                    SelectionCoversSvgViewMarker(_TextEdit->document(),
+                                                 WordProbe);
             } else if (Code == Qt::Key_Backspace &&
                        Cursor.position() > Block.position()) {
                 TakesMarker = HasOptionMarkerAt(_TextEdit->document(),
                                                 Cursor.position() - 1) ||
                     HasSrcPlaceholderAt(_TextEdit->document(),
-                                        Cursor.position() - 1);
+                                        Cursor.position() - 1) ||
+                    HasSvgViewMarkerAt(_TextEdit->document(),
+                                       Cursor.position() - 1);
             } else if (Code == Qt::Key_Delete &&
                        Cursor.position() <
                            Block.position() + Block.length() - 1) {
                 TakesMarker = HasOptionMarkerAt(_TextEdit->document(),
                                                 Cursor.position()) ||
                     HasSrcPlaceholderAt(_TextEdit->document(),
-                                        Cursor.position());
+                                        Cursor.position()) ||
+                    HasSvgViewMarkerAt(_TextEdit->document(),
+                                       Cursor.position());
             }
             if (TakesMarker) {
                 return true;
@@ -10152,7 +10694,9 @@ bool TextEditor::eventFilter(QObject* Watched, QEvent* Event)
             (SelectionCoversOptionMarker(_TextEdit->document(),
                                          Cursor) ||
              SelectionCoversSrcPlaceholder(_TextEdit->document(),
-                                           Cursor))) {
+                                           Cursor) ||
+             SelectionCoversSvgViewMarker(_TextEdit->document(),
+                                          Cursor))) {
             _TextEdit->copy();
             QueueEmptySourceCleanup(this, Cursor);
             RemoveSelectionKeepingDisplayMarks(Cursor);
@@ -10182,7 +10726,9 @@ bool TextEditor::eventFilter(QObject* Watched, QEvent* Event)
             (SelectionCoversOptionMarker(_TextEdit->document(),
                                          Cursor) ||
              SelectionCoversSrcPlaceholder(_TextEdit->document(),
-                                           Cursor))) {
+                                           Cursor) ||
+             SelectionCoversSvgViewMarker(_TextEdit->document(),
+                                          Cursor))) {
             // The key replaces the selection: take the text,
             // keep the markers, and let the key insert at the
             // collapsed cursor below.
@@ -10221,6 +10767,7 @@ bool TextEditor::eventFilter(QObject* Watched, QEvent* Event)
         }
         QTextCharFormat CharFormat = Cursor.charFormat();
         if (CharFormat.property(DocOptionMarkerProperty).isValid() ||
+            CharFormat.property(DocSvgViewMarkerProperty).isValid() ||
             CharFormat.property(DocSrcPlaceholderProperty).isValid()) {
             QTextCharFormat Fixed =
                 IsSourceCodeBlock(Block)
@@ -10799,6 +11346,80 @@ void TextEditor::FreeOwnedNodes()
     _PreservedNodes.clear();
 }
 
+void TextEditor::SetBodyParent(BodyParentKind Kind, const QString& Path)
+{
+    _BodyParentKind = Kind;
+    _BodyParentPath = Path;
+}
+
+bool TextEditor::IsFullDocumentView() const
+{
+    return _FullDocumentView;
+}
+
+void TextEditor::ResetFullDocumentView()
+{
+    _FullDocumentView = false;
+}
+
+void TextEditor::SyncFullDocumentCheck()
+{
+    if (_XmlFullDocumentCheck != nullptr) {
+        QSignalBlocker Blocker(_XmlFullDocumentCheck);
+        _XmlFullDocumentCheck->setChecked(_FullDocumentView);
+    }
+    // Bug 449: the Edit XML box is no longer forced by the full
+    // view. The full document can be edited, so the box stays
+    // live in both views and is disabled only while the draft
+    // is locked read-only (Bug 436).
+    if (_XmlEditCheck != nullptr) {
+        _XmlEditCheck->setEnabled(!_ReadOnly);
+    }
+    // The pane follows the Edit XML box, in either view: checked
+    // means editable. The lock is folded in, so a programmatic
+    // check under the lock cannot open the pane.
+    if (_XmlEdit != nullptr) {
+        bool Editing = _XmlEditCheck != nullptr &&
+                       _XmlEditCheck->isChecked();
+        _XmlEdit->setReadOnly(_ReadOnly || !Editing);
+    }
+}
+
+xmlNodePtr TextEditor::BodyParentNode() const
+{
+    if (_Document == nullptr) {
+        return nullptr;
+    }
+    switch (_BodyParentKind) {
+    case BodyParentKind::Section:
+        return _Document->FindSectionNode(_BodyParentPath);
+    case BodyParentKind::Abstract:
+        return DocDocument::ChildElement(_Document->FrontNode(), "abstract");
+    case BodyParentKind::Note: {
+        QVector<xmlNodePtr> Notes = _Document->NoteNodes();
+        bool Ok = false;
+        int Index = _BodyParentPath.toInt(&Ok);
+        if (!Ok || Index < 0 || Index >= Notes.size()) {
+            return Notes.isEmpty() ? nullptr : Notes.first();
+        }
+        return Notes.at(Index);
+    }
+    case BodyParentKind::Boilerplate: {
+        QVector<xmlNodePtr> Sections =
+            _Document->BoilerplateSectionNodes();
+        bool Ok = false;
+        int Index = _BodyParentPath.toInt(&Ok);
+        if (!Ok || Index < 0 || Index >= Sections.size()) {
+            return nullptr;
+        }
+        return Sections.at(Index);
+    }
+    case BodyParentKind::None:
+    default:
+        return nullptr;
+    }
+}
+
 void TextEditor::SetBodyNodes(const QVector<xmlNodePtr>& Nodes)
 {
     QSignalBlocker Blocker(this);
@@ -10906,9 +11527,54 @@ void TextEditor::SetAllowSubsections(bool Allow)
     _AllowSubsections = Allow;
 }
 
+void TextEditor::SetXmlValidateText(
+    std::function<DocValidationResult(const QString&, bool)> Validate)
+{
+    _XmlValidateText = Validate;
+}
+
+void TextEditor::SetXmlApplyFullDocument(
+    std::function<bool(const QString&, QString&)> Apply)
+{
+    _XmlApplyFullDocument = Apply;
+}
+
 bool TextEditor::XmlEditsPending() const
 {
     return _XmlDirty;
+}
+
+bool TextEditor::ApplyFullDocumentEdits()
+{
+    if (!_XmlApplyFullDocument) {
+        QMessageBox::warning(
+            this, tr("XML error"),
+            tr("The XML could not be applied: the whole-document "
+               "reload is not available. The document is unchanged."));
+        return false;
+    }
+    QString Error;
+    if (!_XmlApplyFullDocument(_XmlEdit->toPlainText(), Error)) {
+        // A parse failure carries its reason in Error; a schema
+        // failure leaves Error empty because the Validate dialog
+        // already showed the errors, and no second box pops.
+        if (!Error.isEmpty()) {
+            QMessageBox::warning(
+                this, tr("XML error"),
+                tr("The XML could not be applied:\n%1\n\nFix the XML "
+                   "and uncheck Edit XML to try again. The document "
+                   "is unchanged.").arg(Error));
+        }
+        return false;
+    }
+    _XmlDirty = false;
+    if (_XmlEditCheck != nullptr) {
+        QSignalBlocker Blocker(_XmlEditCheck);
+        _XmlEditCheck->setChecked(false);
+    }
+    _XmlEdit->setReadOnly(true);
+    RefreshXmlTab();
+    return true;
 }
 
 bool TextEditor::ApplyXmlEdits()
@@ -10916,16 +11582,21 @@ bool TextEditor::ApplyXmlEdits()
     if (!XmlEditsPending()) {
         return true;
     }
+    // Bug 449: in the full-document view the pane holds the whole
+    // document, so the edits apply as a full reload, not a splice.
+    if (_FullDocumentView) {
+        return ApplyFullDocumentEdits();
+    }
     QVector<xmlNodePtr> Parsed;
     QString Error;
     if (!ParseXmlFragment(_XmlEdit->toPlainText(), Parsed, Error)) {
-        // The error is shown and the box stays unchecked, so the
+        // The error is shown and the box stays checked, so the
         // XML can be fixed; the model is untouched, so a bad
         // paste cannot corrupt the document or drop edits.
         QMessageBox::warning(
             this, tr("XML error"),
             tr("The XML could not be applied:\n%1\n\nFix the XML "
-               "and re-check Read-only to try again. The document "
+               "and uncheck Edit XML to try again. The document "
                "is unchanged.").arg(Error));
         for (xmlNodePtr Node : Parsed) {
             xmlFreeNode(Node);
@@ -10954,6 +11625,28 @@ bool TextEditor::ApplyXmlEdits()
         }
         return false;
     }
+    // Bug 449: validate the spliced candidate before applying.
+    // The candidate is the whole document with the edited body
+    // (and any pasted sections) folded in, including the
+    // preserved nodes, so validation sees the real document the
+    // apply would make. The model is untouched until the check
+    // passes. With no hook, no document, or no parent filled
+    // yet, the edit applies parse-only, as before.
+    if (_XmlValidateText != nullptr && _Document != nullptr &&
+        BodyParentNode() != nullptr) {
+        QString Candidate = _Document->FullDocumentXml(
+            BodyParentNode(), Body, _PreservedNodes, Sections);
+        DocValidationResult Checked = _XmlValidateText(Candidate, false);
+        if (!Checked.Valid && Checked.Checked) {
+            // The Validate dialog already showed the errors.
+            // The line numbers in it are for the whole
+            // document, not for the pane text.
+            for (xmlNodePtr Node : Parsed) {
+                xmlFreeNode(Node);
+            }
+            return false;
+        }
+    }
     SetBodyNodes(Body);
     if (!Sections.isEmpty()) {
         // The owner copies the sections into the document
@@ -10965,9 +11658,9 @@ bool TextEditor::ApplyXmlEdits()
         xmlFreeNode(Node);
     }
     _XmlDirty = false;
-    if (_XmlReadOnlyCheck != nullptr) {
-        QSignalBlocker Blocker(_XmlReadOnlyCheck);
-        _XmlReadOnlyCheck->setChecked(true);
+    if (_XmlEditCheck != nullptr) {
+        QSignalBlocker Blocker(_XmlEditCheck);
+        _XmlEditCheck->setChecked(false);
     }
     _XmlEdit->setReadOnly(true);
     // SetBodyNodes fills without sending TextChanged, so the
@@ -11388,17 +12081,25 @@ void TextEditor::Clear()
     _SettingParagraphs = true;
     _TextEdit->clear();
     _XmlEdit->clear();
-    // Bug 520: a fresh fill starts read-only, with no pending
+    // Bug 520: a fresh fill starts not editing, with no pending
     // XML edits.
     _XmlDirty = false;
-    if (_XmlReadOnlyCheck != nullptr) {
-        QSignalBlocker CheckBlocker(_XmlReadOnlyCheck);
-        _XmlReadOnlyCheck->setChecked(true);
+    // Bug 447: the cleared editor shows no body, so it forgets
+    // which parent it showed. The shared full-document choice
+    // itself is not reset here: Clear also runs when a section
+    // is removed within the same document, and the other panes
+    // keep the view. The checkbox follows the shared state.
+    _BodyParentKind = BodyParentKind::None;
+    _BodyParentPath.clear();
+    if (_XmlEditCheck != nullptr) {
+        QSignalBlocker CheckBlocker(_XmlEditCheck);
+        _XmlEditCheck->setChecked(false);
     }
     if (_XmlPreservedNote != nullptr) {
         _XmlPreservedNote->setVisible(false);
     }
     _XmlEdit->setReadOnly(true);
+    SyncFullDocumentCheck();
     FreeOwnedNodes();
     _SettingParagraphs = false;
 }
@@ -11433,40 +12134,154 @@ void TextEditor::OnTabChanged(int Index)
     }
     // Switching to the Text tab applies pending XML edits, so
     // the Text tab shows the pasted content and a later save
-    // cannot lose it. On a parse error the switch is refused
-    // and the user stays on the XML tab to fix the XML (Bug 520).
+    // cannot lose it. On a parse or validation error the switch
+    // is refused and the user stays on the XML tab to fix the
+    // XML (Bugs 520, 449).
     if (XmlEditsPending() && !ApplyXmlEdits()) {
         QSignalBlocker Blocker(_Tabs);
         _Tabs->setCurrentWidget(_XmlPage);
     }
 }
 
-void TextEditor::OnXmlReadOnlyToggled(bool Checked)
+void TextEditor::OnXmlEditToggled(bool Editing)
 {
-    if (Checked) {
-        // Re-checking applies the edits. On a parse error the
-        // box is left unchecked so the XML can be fixed (Bug 520).
+    // Bug 436: while the draft is published and read-only the
+    // box stays unchecked, so the XML pane cannot be opened for
+    // editing. The box is disabled while locked, so this guard
+    // covers only a programmatic toggle.
+    if (_ReadOnly && Editing) {
+        QSignalBlocker Blocker(_XmlEditCheck);
+        _XmlEditCheck->setChecked(false);
+        return;
+    }
+    if (!Editing) {
+        // Unchecking applies the edits. On a parse or validation
+        // error the box is left checked so the XML can be fixed
+        // (Bugs 520, 449).
         if (!ApplyXmlEdits()) {
-            QSignalBlocker Blocker(_XmlReadOnlyCheck);
-            _XmlReadOnlyCheck->setChecked(false);
+            QSignalBlocker Blocker(_XmlEditCheck);
+            _XmlEditCheck->setChecked(true);
         }
         return;
     }
-    // Unchecking opens the pane for editing: it becomes
-    // editable and shows only the body nodes, so the re-parse
-    // has no preserved content to separate out. Preserved
-    // content is kept, and reappears when the box is re-checked.
+    // Bug 449: checking first asks the owner to save the draft,
+    // so aborting the edit returns to the saved state and no
+    // unsaved model work is at risk when the edit reloads the
+    // document. The save is best-effort: a save that fails still
+    // enters edit mode. The save may have applied another pane's
+    // pending edits and cleared this editor, so make sure the
+    // box still says editing before opening the pane.
+    emit EditXmlRequested();
+    if (_XmlEditCheck != nullptr && !_XmlEditCheck->isChecked()) {
+        QSignalBlocker Blocker(_XmlEditCheck);
+        _XmlEditCheck->setChecked(true);
+    }
+    // Checking opens the pane for editing. In the per-section
+    // view it shows only the body nodes, so the re-parse has no
+    // preserved content to separate out; preserved content is
+    // kept, and reappears when the box is unchecked. In the full
+    // view the whole document stays showing, and the cursor and
+    // scroll are kept across the refresh, so a long document
+    // does not strand the user at line 1.
+    int CursorPosition = -1;
+    int ScrollValue = 0;
+    if (_FullDocumentView && _XmlEdit != nullptr) {
+        CursorPosition = _XmlEdit->textCursor().position();
+        ScrollValue = _XmlEdit->verticalScrollBar()->value();
+    }
     _XmlEdit->setReadOnly(false);
     _XmlDirty = false;
     RefreshXmlTab();
+    if (CursorPosition >= 0 && _XmlEdit != nullptr) {
+        QTextCursor Cursor = _XmlEdit->textCursor();
+        Cursor.setPosition(qMin(CursorPosition,
+                                _XmlEdit->document()->characterCount() - 1));
+        _XmlEdit->setTextCursor(Cursor);
+        _XmlEdit->verticalScrollBar()->setValue(ScrollValue);
+    }
     _XmlEdit->setFocus();
+}
+
+void TextEditor::OnXmlFullDocumentToggled(bool Checked)
+{
+    // Pending XML edits live only in the pane text: switching
+    // views regenerates the pane from the model and the live
+    // body, so apply them first or they would be lost. The
+    // apply runs BEFORE the view flips, so it follows the view
+    // being left: a full-document edit applies as a reload, a
+    // per-section edit as a splice. On a parse or validation
+    // error the switch is refused and the box stays as it was,
+    // so the user stays in the current view to fix the XML
+    // (Bugs 520, 449).
+    if (XmlEditsPending() && !ApplyXmlEdits()) {
+        if (_XmlFullDocumentCheck != nullptr) {
+            QSignalBlocker Blocker(_XmlFullDocumentCheck);
+            _XmlFullDocumentCheck->setChecked(!Checked);
+        }
+        return;
+    }
+    _FullDocumentView = Checked;
+    _XmlDirty = false;
+    // The checkbox states follow the shared view (Bug 449: the
+    // Edit XML box stays live in the full view too; only the
+    // published lock disables it). Sync also brings the other
+    // panes' boxes in line the next time they refresh.
+    SyncFullDocumentCheck();
+    RefreshXmlTab();
+}
+
+/**
+ * @brief Locks or unlocks the editor for a published draft (Bugs 436, 449).
+ *
+ * Locking sets the Text tab read-only, disables the list and
+ * Blocks buttons, and forces the XML tab read-only with its
+ * Edit XML box unchecked and disabled, so the XML cannot be
+ * opened for editing while the draft is locked. Unchecking the
+ * box applies any pending XML edits first; when the owner
+ * marks a draft published it applies them before calling
+ * here, so the uncheck applies cleanly. Unlocking restores the
+ * Text tab and the buttons, re-enables the Edit XML box, and
+ * leaves the XML pane as the box says. The figure version
+ * picker and the markers checkbox are untouched in both
+ * directions: switching the artwork version shown and showing
+ * the markers are viewing, not editing.
+ * @param ReadOnly True to lock, false to unlock.
+ */
+void TextEditor::SetReadOnly(bool ReadOnly)
+{
+    _ReadOnly = ReadOnly;
+    _TextEdit->setReadOnly(ReadOnly);
+    _BulletedButton->setEnabled(!ReadOnly);
+    _NumberedButton->setEnabled(!ReadOnly);
+    _DefinitionButton->setEnabled(!ReadOnly);
+    _BlocksButton->setEnabled(!ReadOnly);
+    _ExitBlockAction->setEnabled(!ReadOnly);
+    if (_XmlEditCheck != nullptr) {
+        if (ReadOnly) {
+            // No signal blocker: unchecking applies pending XML
+            // edits through the toggle handler, as the old
+            // re-check did.
+            _XmlEditCheck->setChecked(false);
+        }
+        // Bug 449: the box stays enabled unless the draft is
+        // locked. The full-document view no longer disables it:
+        // the full document can be edited.
+        _XmlEditCheck->setEnabled(!ReadOnly);
+    }
+    // The pane follows the box: unchecked means read-only. The
+    // direct set covers an uncheck that did not apply (a parse
+    // or validation error leaves the box checked under Bugs 520
+    // and 449), so the pane is read-only either way while locked.
+    bool Editing = _XmlEditCheck != nullptr &&
+                   _XmlEditCheck->isChecked();
+    _XmlEdit->setReadOnly(ReadOnly || !Editing);
 }
 
 void TextEditor::OnXmlTextChanged()
 {
     // Programmatic fills block this signal; only a user edit
     // while the pane is editable marks the XML dirty (Bug 520).
-    if (_XmlReadOnlyCheck != nullptr && !_XmlReadOnlyCheck->isChecked()) {
+    if (_XmlEditCheck != nullptr && _XmlEditCheck->isChecked()) {
         _XmlDirty = true;
     }
 }
@@ -11483,6 +12298,7 @@ static bool BlockHasNonGearText(const QTextBlock& Block)
 {
     QString Text = Block.text();
     Text.remove(OptionGlyph);
+    Text.remove(SvgViewMarkerText());
     return !Text.trimmed().isEmpty();
 }
 
@@ -11881,6 +12697,119 @@ void TextEditor::UpdateOptionMarkers()
             }
             MovedText = true;
         }
+        // The SVG view marker (Bug 419 v4): a figure's first
+        // block carries a "[View SVG]" control at its end
+        // when the figure has an SVG version, whether the
+        // ASCII or the SVG version is showing. It is display
+        // only, like the gears above, but it is NOT tied to
+        // the "Show option markers" setting: it always shows
+        // when the figure has an SVG version. A figure with
+        // no SVG version gets no marker, and a marker on any
+        // other block is stray and goes.
+        QTextBlock SvgMarkerBlock = FigureSvgMarkerBlock(Block);
+        bool WantsSvgMarker =
+            SvgMarkerBlock.isValid() && SvgMarkerBlock == Block &&
+            FigureHasSvgVersion(Block);
+        QString SvgLabel = SvgViewMarkerText();
+        struct FoundSvgMarker {
+            int From;
+            int To;
+            QString Text;
+            QTextCharFormat Format;
+        };
+        QVector<FoundSvgMarker> FoundSvg;
+        for (QTextBlock::iterator It = Block.begin(); !It.atEnd(); ++It) {
+            QTextFragment Fragment = It.fragment();
+            if (!Fragment.charFormat()
+                     .property(DocSvgViewMarkerProperty)
+                     .isValid()) {
+                continue;
+            }
+            FoundSvgMarker Found;
+            Found.From = Fragment.position();
+            Found.To = Found.From + Fragment.length();
+            Found.Text = Fragment.text();
+            Found.Format = Fragment.charFormat();
+            FoundSvg.append(Found);
+        }
+        // The block is already right when its one marker
+        // fragment is exactly the label, ending at the end
+        // of the block's text, with the marker format and
+        // hover text, and there is no other marker fragment.
+        bool SvgMarkerRight = false;
+        if (WantsSvgMarker && FoundSvg.size() == 1) {
+            QTextCharFormat WantedFormat = FormatForSvgViewMarker();
+            int SvgWantedStart = BlockPos + Block.text().length();
+            SvgMarkerRight =
+                FoundSvg.first().Text == SvgLabel &&
+                FoundSvg.first().To == SvgWantedStart &&
+                FoundSvg.first().Format.property(DocSvgViewMarkerProperty)
+                        .toString() == QLatin1String("svgview") &&
+                FoundSvg.first().Format.toolTip() ==
+                    WantedFormat.toolTip() &&
+                FoundSvg.first().Format.fontUnderline() &&
+                FoundSvg.first().Format.foreground().color() ==
+                    QApplication::palette().link().color();
+        }
+        if (!SvgMarkerRight) {
+            // Wrong markers go, last first, so the positions
+            // stay valid. Only the label itself is removed:
+            // text typed beside it that took its format keeps
+            // its text but loses the marker property and the
+            // hover text, so it reads back as plain text.
+            for (int i = FoundSvg.size() - 1; i >= 0; --i) {
+                int From = FoundSvg[i].From;
+                int To = FoundSvg[i].To;
+                int At = FoundSvg[i].Text.indexOf(SvgLabel);
+                if (At >= 0) {
+                    int LabelFrom = From + At;
+                    int LabelTo = LabelFrom + SvgLabel.size();
+                    Sweep.setPosition(LabelFrom);
+                    Sweep.setPosition(LabelTo, QTextCursor::KeepAnchor);
+                    Sweep.removeSelectedText();
+                    if (CursorPos > LabelTo) {
+                        CursorPos -= SvgLabel.size();
+                    } else if (CursorPos > LabelFrom) {
+                        CursorPos = LabelFrom;
+                    }
+                    if (CursorAnchor > LabelTo) {
+                        CursorAnchor -= SvgLabel.size();
+                    } else if (CursorAnchor > LabelFrom) {
+                        CursorAnchor = LabelFrom;
+                    }
+                    MovedText = true;
+                    To -= SvgLabel.size();
+                }
+                if (To > From) {
+                    // Text remains in the fragment: clear
+                    // the marker property from it.
+                    QTextCharFormat Fixed = FoundSvg[i].Format;
+                    Fixed.clearProperty(DocSvgViewMarkerProperty);
+                    Fixed.setToolTip(QString());
+                    Sweep.setPosition(From);
+                    Sweep.setPosition(To, QTextCursor::KeepAnchor);
+                    Sweep.setCharFormat(Fixed);
+                }
+            }
+            if (WantsSvgMarker) {
+                // The label goes at the end of the block's
+                // text, after the caption or first artwork
+                // line: the ASCII art is never shifted.
+                QTextBlock Fresh = Document->findBlock(BlockPos);
+                int InsertAt = Fresh.isValid()
+                    ? Fresh.position() + Fresh.text().length()
+                    : BlockPos;
+                Sweep.setPosition(InsertAt);
+                Sweep.insertText(SvgLabel, FormatForSvgViewMarker());
+                if (CursorPos > InsertAt) {
+                    CursorPos += SvgLabel.size();
+                }
+                if (CursorAnchor > InsertAt) {
+                    CursorAnchor += SvgLabel.size();
+                }
+                MovedText = true;
+            }
+        }
     }
     Sweep.endEditBlock();
     if (MovedText) {
@@ -11924,24 +12853,33 @@ void TextEditor::OnContextMenuRequested(const QPoint& Pos)
         At = _TextEdit->cursorRect().center();
     }
     QMenu* Menu = _TextEdit->createStandardContextMenu();
-    Menu->addSeparator();
-    AddSpellActions(Menu, At);
-    AddSourceOptionsActions(Menu, At);
-    AddContainerOptionsActions(Menu, At);
-    AddListOptionsActions(Menu, At);
-    AddListItemOptionsActions(Menu, At);
-    AddTextOptionsActions(Menu, At);
-    AddTableOptionsActions(Menu, At);
-    AddFigureOptionsActions(Menu, At);
-    AddTagActions(Menu);
-    AddRenameLinkAction(Menu, At);
-    AddEditIrefAction(Menu, At);
-    AddEditErefAction(Menu, At);
-    AddEditRelrefAction(Menu, At);
-    AddEditXrefFormAction(Menu, At);
-    AddInlineAttributeActions(Menu, At);
+    // Bug 436: a published draft is read-only. The standard
+    // menu still offers Copy and Select All; the editing
+    // actions below (spelling, source, containers, lists,
+    // tables, figures, tags, links, references) are not added
+    // at all while locked, so there is nothing to click.
+    if (!_TextEdit->isReadOnly()) {
+        Menu->addSeparator();
+        AddSpellActions(Menu, At);
+        AddSourceOptionsActions(Menu, At);
+        AddContainerOptionsActions(Menu, At);
+        AddListOptionsActions(Menu, At);
+        AddListItemOptionsActions(Menu, At);
+        AddTextOptionsActions(Menu, At);
+        AddTableOptionsActions(Menu, At);
+        AddFigureOptionsActions(Menu, At);
+        AddTagActions(Menu);
+        AddRenameLinkAction(Menu, At);
+        AddEditIrefAction(Menu, At);
+        AddEditErefAction(Menu, At);
+        AddEditRelrefAction(Menu, At);
+        AddEditXrefFormAction(Menu, At);
+        AddInlineAttributeActions(Menu, At);
+    }
     bool CoveredMarkers = SelectionCoversOptionMarker(
-        _TextEdit->document(), _TextEdit->textCursor());
+        _TextEdit->document(), _TextEdit->textCursor()) ||
+        SelectionCoversSvgViewMarker(
+            _TextEdit->document(), _TextEdit->textCursor());
     Menu->exec(_TextEdit->viewport()->mapToGlobal(At));
     delete Menu;
     if (CoveredMarkers) {
@@ -11958,6 +12896,35 @@ void TextEditor::RefreshXmlTab()
     if (_XmlDirty) {
         return;
     }
+    // Bug 447: bring this pane's boxes in line with the shared
+    // full-document choice before rewriting the pane.
+    SyncFullDocumentCheck();
+    if (_FullDocumentView) {
+        // The whole document, from the model with this body's
+        // live nodes folded in, so unapplied text edits show
+        // here the same way they show in the per-section view.
+        // The model is never touched: FullDocumentXml works on
+        // a deep copy, and the live nodes built here are freed
+        // below. With no document, or no parent filled yet, the
+        // stored document (or nothing) shows instead.
+        QString Xml;
+        if (_Document != nullptr) {
+            QVector<xmlNodePtr> Live = BodyNodes();
+            Xml = _Document->FullDocumentXml(BodyParentNode(), Live,
+                                             _PreservedNodes);
+            for (xmlNodePtr Node : Live) {
+                xmlFreeNode(Node);
+            }
+        }
+        // Preserved content is part of the full document, so
+        // the editing note never shows here.
+        if (_XmlPreservedNote != nullptr) {
+            _XmlPreservedNote->setVisible(false);
+        }
+        QSignalBlocker Blocker(_XmlEdit);
+        _XmlEdit->setPlainText(Xml);
+        return;
+    }
     QVector<xmlNodePtr> Nodes = BodyNodes();
     QStringList Parts;
     // While the pane is editable it shows only the body nodes:
@@ -11965,8 +12932,8 @@ void TextEditor::RefreshXmlTab()
     // no preserved content to separate out, and nothing
     // preserved can be lost by an edit. In read-only mode the
     // pane shows body and preserved nodes, as before.
-    bool Editing = _XmlReadOnlyCheck != nullptr &&
-                   !_XmlReadOnlyCheck->isChecked();
+    bool Editing = _XmlEditCheck != nullptr &&
+                   _XmlEditCheck->isChecked();
     int PreservedIndex = 0;
     for (int Index = 0; Index < Nodes.size(); ++Index) {
         if (!Editing) {
@@ -11992,8 +12959,8 @@ void TextEditor::RefreshXmlTab()
         if (Editing && HasPreserved) {
             _XmlPreservedNote->setText(
                 tr("Preserved content is hidden while editing; "
-                   "it is kept and shown again when Read-only is "
-                   "re-checked."));
+                   "it is kept and shown again when Edit XML is "
+                   "unchecked."));
         }
     }
     {
@@ -12980,7 +13947,15 @@ void TextEditor::AddEditIrefAction(QMenu* Menu, const QPoint& Pos)
             Block = Block.next();
         }
         Cursor.endEditBlock();
+        // Land the caret just after the edited marker, so the
+        // view stays at the index entry (Bug 607). A fresh
+        // document cursor sits at position 0, and setting it
+        // scrolled the section back to the top. The edit only
+        // changes character formats, so End is still the end
+        // of the marker.
+        Cursor.setPosition(End);
         _TextEdit->setTextCursor(Cursor);
+        _TextEdit->setFocus();
     });
 }
 
@@ -13052,6 +14027,46 @@ void TextEditor::AddReferenceSubmenu(QMenu* Menu)
         Restore.setPosition(CursorPos);
         _TextEdit->setTextCursor(Restore);
         CiteBibliographyReference(Anchor.trimmed(), Highlight, Start, End);
+    });
+    // Cite a reference by anchor (Bug 428): the xref-first
+    // lookup. The author types an anchor (prefilled with the
+    // cleaned selection when there is one); the owner cites it
+    // directly when the document already provides it, and looks
+    // it up at bib.ietf.org (an xi:include, never a copied-in
+    // entry) when it does not. Offered always, with or without
+    // a selection, unlike New reference from selection below.
+    QAction* CiteByAnchorAction =
+        ExternalMenu->addAction(tr("Cite a reference by anchor..."));
+    connect(CiteByAnchorAction, &QAction::triggered, this, [this]() {
+        QString Prefill;
+        QTextCursor Cursor = _TextEdit->textCursor();
+        if (Cursor.hasSelection()) {
+            Prefill = CleanReferenceName(Cursor.selectedText());
+        }
+        bool Ok = false;
+        QString Name = QInputDialog::getText(
+            this, tr("Cite a Reference by Anchor"),
+            tr("Reference anchor (for example RFC2119 or "
+               "I-D.ietf-oauth-browser-based-apps-13):"),
+            QLineEdit::Normal, Prefill, &Ok);
+        if (!Ok) {
+            return;
+        }
+        QString Anchor = CleanReferenceName(Name);
+        Anchor.remove(QRegularExpression(QStringLiteral("\\s+")));
+        while (Anchor.isEmpty()) {
+            Name = QInputDialog::getText(
+                this, tr("Cite a Reference by Anchor"),
+                tr("Reference anchor (required):"),
+                QLineEdit::Normal, QString(), &Ok);
+            if (!Ok) {
+                return;
+            }
+            Anchor = CleanReferenceName(Name);
+            Anchor.remove(QRegularExpression(QStringLiteral("\\s+")));
+        }
+        emit MakeReferenceRequested(CiteExternalByAnchorAction, nullptr,
+                                    Anchor, QString());
     });
     // New reference from selection (Bug 586): the old
     // References menu's create-and-cite workflow, folded in
@@ -13492,15 +14507,12 @@ void TextEditor::AddTagActions(QMenu* Menu)
             connect(Action, &QAction::triggered, this, [this, Name]() {
                 WrapSelection(Name);
             });
-        } else {
-            bool Active = StackHolds(Stack, Name);
-            QString Text = Active ? tr("%1 - End").arg(Label)
-                                  : tr("%1 - Start").arg(Label);
-            QAction* Action = Menu->addAction(Text);
-            connect(Action, &QAction::triggered, this, [this, Name, Active]() {
-                ToggleTag(Name, Active);
-            });
         }
+        // Bug 620: with nothing selected, a non-empty inline
+        // tag offers no menu item. The "<Label> - Start" /
+        // "<Label> - End" item is gone: the tag is applied by
+        // highlighting the text and choosing it, which is the
+        // one way the menu offers these tags now.
     }
 
     // Tags present, for removal: the stack at the cursor, or every
@@ -13933,6 +14945,29 @@ static QVector<QPair<QString, QString>> TableCellAttributesAt(
     QVector<QPair<QString, QString>> Attributes =
         NodeAttributes(CellNode);
     xmlFreeNode(CellNode);
+    // Bug 605: the spans live in the grid, not the variant, so
+    // the menu shows them from the cell itself: a merged cell
+    // offers its span, a single cell offers none (blank).
+    int Row = -1;
+    int Column = -1;
+    if (TableCellOfBlock(Document, Block, Row, Column)) {
+        QTextTable* Frame = TableOfBlock(Document, Block);
+        if (Frame != nullptr) {
+            QTextTableCell Cell = Frame->cellAt(Row, Column);
+            if (Cell.isValid()) {
+                if (Cell.columnSpan() > 1) {
+                    Attributes.append(QPair<QString, QString>(
+                        QStringLiteral("colspan"),
+                        QString::number(Cell.columnSpan())));
+                }
+                if (Cell.rowSpan() > 1) {
+                    Attributes.append(QPair<QString, QString>(
+                        QStringLiteral("rowspan"),
+                        QString::number(Cell.rowSpan())));
+                }
+            }
+        }
+    }
     return Attributes;
 }
 
@@ -16183,6 +17218,170 @@ void TextEditor::ApplyTableRowAttributes(
     _TextEdit->setFocus();
 }
 
+/**
+ * @brief Clears the display-only gear and blank text from the
+ *        cells a new span is about to absorb (Bug 605).
+ *
+ * Qt joins a non-empty block with a space when cells merge, so
+ * a gear-only block would leave a trailing space in the merged
+ * cell; a truly empty block joins with no space (harness
+ * proven). Every absorbed cell is blank - checked before this
+ * runs - so clearing its blocks loses no content, and the
+ * merged cell keeps exactly the origin cell's text.
+ * @param Document The document.
+ * @param Frame The table.
+ * @param Row The origin cell's grid row.
+ * @param Column The origin cell's grid column.
+ * @param RequestedRowspan The new row span.
+ * @param RequestedColspan The new column span.
+ * @param CoveredRowspan The rows the origin already covers.
+ * @param CoveredColspan The columns the origin already covers.
+ */
+static void ClearAbsorbedTableCells(
+    QTextDocument* Document, QTextTable* Frame, int Row, int Column,
+    int RequestedRowspan, int RequestedColspan, int CoveredRowspan,
+    int CoveredColspan)
+{
+    QSet<int> Seen;
+    QTextCursor Clear(Document);
+    for (int r = Row; r < Row + RequestedRowspan; ++r) {
+        for (int c = Column; c < Column + RequestedColspan; ++c) {
+            if (r < Row + CoveredRowspan &&
+                c < Column + CoveredColspan) {
+                continue;
+            }
+            QTextTableCell Cell = Frame->cellAt(r, c);
+            if (!Cell.isValid()) {
+                continue;
+            }
+            int FirstPos = Cell.firstCursorPosition().position();
+            if (Seen.contains(FirstPos)) {
+                continue;
+            }
+            Seen.insert(FirstPos);
+            QTextBlock First = Cell.firstCursorPosition().block();
+            QTextBlock Last = Cell.lastCursorPosition().block();
+            for (QTextBlock CellBlock = First; CellBlock.isValid();
+                 CellBlock = CellBlock.next()) {
+                if (!CellBlock.text().isEmpty()) {
+                    Clear.setPosition(CellBlock.position());
+                    Clear.setPosition(
+                        CellBlock.position() + CellBlock.length() - 1,
+                        QTextCursor::KeepAnchor);
+                    Clear.removeSelectedText();
+                }
+                if (CellBlock == Last) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @brief Brings one table cell's grid span to the requested size (Bug 605).
+ *
+ * The span the user typed lives in the grid, not the cell map:
+ * the save reads columnSpan() and rowSpan() from the frame, so
+ * the frame itself must match. A smaller span splits the cell
+ * back first - a split keeps the origin cell's text and hands
+ * the freed cells the origin's marking, so each outside the new
+ * span is re-marked fresh, header flag copied, kept attributes
+ * on the origin only (the SplitTableCell pattern) - and a
+ * larger span then merges the cleared cells across. Growing
+ * alone merges directly: an already-merged cell extends
+ * (harness proven). The absorbed cells are blank (checked
+ * before this runs), and their gears are cleared first, so the
+ * merge joins nothing. No rows or columns are removed.
+ * @param Document The document.
+ * @param Frame The table.
+ * @param Row The origin cell's grid row.
+ * @param Column The origin cell's grid column.
+ * @param RequestedColspan The new column span, 1 or more.
+ * @param RequestedRowspan The new row span, 1 or more.
+ * @param CurrentColspan The cell's column span now.
+ * @param CurrentRowspan The cell's row span now.
+ */
+static void SyncTableCellSpan(QTextDocument* Document, QTextTable* Frame,
+                              int Row, int Column, int RequestedColspan,
+                              int RequestedRowspan, int CurrentColspan,
+                              int CurrentRowspan)
+{
+    if (RequestedColspan == CurrentColspan &&
+        RequestedRowspan == CurrentRowspan) {
+        return;
+    }
+    int CoveredColspan = CurrentColspan;
+    int CoveredRowspan = CurrentRowspan;
+    if (RequestedColspan < CurrentColspan ||
+        RequestedRowspan < CurrentRowspan) {
+        // Shrink: split back to single cells first, so a later
+        // merge starts from a clean grid.
+        QTextBlock FirstBlock =
+            Frame->cellAt(0, 0).firstCursorPosition().block();
+        xmlNodePtr Shell = nullptr;
+        QVector<DocTableRowMark> Marks;
+        TablePayloadOf(FirstBlock, Shell, Marks);
+        QVariant Payload = TableToVariant(Shell, Marks);
+        xmlFreeNode(Shell);
+        int Group = FirstBlock.blockFormat()
+                        .property(DocTableGroupProperty)
+                        .toInt();
+        xmlNodePtr Origin = nullptr;
+        TableCellFromVariant(
+            Frame->cellAt(Row, Column)
+                .firstCursorPosition()
+                .block()
+                .blockFormat()
+                .property(DocTableCellProperty),
+            Origin);
+        Frame->splitCell(Row, Column, 1, 1);
+        CoveredColspan = 1;
+        CoveredRowspan = 1;
+        // The split hands the freed cells the origin cell's
+        // marking, so each outside the new span is re-marked
+        // fresh: the header flag is copied, and the kept
+        // attributes stay on the origin cell only.
+        for (int r = Row; r < Row + CurrentRowspan; ++r) {
+            for (int c = Column; c < Column + CurrentColspan; ++c) {
+                if (r == Row && c == Column) {
+                    continue;
+                }
+                if (r < Row + RequestedRowspan &&
+                    c < Column + RequestedColspan) {
+                    continue;
+                }
+                QTextTableCell Fresh = Frame->cellAt(r, c);
+                QTextCursor AtCell = Fresh.firstCursorPosition();
+                xmlNodePtr FreshCell = nullptr;
+                if (Origin != nullptr &&
+                    DocDocument::NodeNameEquals(Origin, "th")) {
+                    FreshCell = NewNode("th");
+                } else {
+                    FreshCell = NewNode("td");
+                }
+                SetTableCellProperties(AtCell, Group, Payload,
+                                       FreshCell);
+                if (FreshCell != nullptr &&
+                    DocDocument::NodeNameEquals(FreshCell, "th")) {
+                    QTextCharFormat Typing = AtCell.charFormat();
+                    Typing.setFontWeight(QFont::Bold);
+                    AtCell.setCharFormat(Typing);
+                }
+                xmlFreeNode(FreshCell);
+            }
+        }
+        xmlFreeNode(Origin);
+    }
+    if (RequestedColspan > 1 || RequestedRowspan > 1) {
+        ClearAbsorbedTableCells(Document, Frame, Row, Column,
+                                RequestedRowspan, RequestedColspan,
+                                CoveredRowspan, CoveredColspan);
+        Frame->mergeCells(Row, Column, RequestedRowspan,
+                          RequestedColspan);
+    }
+}
+
 void TextEditor::ApplyTableCellAttributes(
     int FirstBlockPos,
     const QVector<QPair<QString, QString>>& Attributes)
@@ -16207,6 +17406,116 @@ void TextEditor::ApplyTableCellAttributes(
     QVariant CellValue = TableCellToVariant(CellNode);
     QString Align = AttributeOf(Attributes, QStringLiteral("align"));
     xmlFreeNode(CellNode);
+    // Bug 605: the span the user typed lives in the grid, not
+    // the cell map - the save reads columnSpan() and rowSpan()
+    // from the frame - so the frame itself must match. A blank
+    // or missing span is 1; anything else must be a whole
+    // number of 1 or more. A span that runs past the table's
+    // edge, or would cover a neighbour cell holding text or
+    // part of another merged cell, is refused: the stored
+    // attributes and the grid keep the old span, and the
+    // warning says why.
+    int Row = -1;
+    int Column = -1;
+    QTextTable* Frame = TableOfBlock(Document, Block);
+    bool GridKnown = Frame != nullptr &&
+                     TableCellOfBlock(Document, Block, Row, Column);
+    int CurrentColspan = 1;
+    int CurrentRowspan = 1;
+    if (GridKnown) {
+        QTextTableCell Cell = Frame->cellAt(Row, Column);
+        CurrentColspan = Cell.columnSpan();
+        CurrentRowspan = Cell.rowSpan();
+    }
+    int RequestedColspan = CurrentColspan;
+    int RequestedRowspan = CurrentRowspan;
+    QString Refusal;
+    // Parses one typed span: blank is 1; anything else must be
+    // a whole number of 1 or more, else Refusal says why.
+    auto ParseSpan = [&](const QString& Text, const QString& Label,
+                         int& Span) {
+        if (Text.isEmpty()) {
+            Span = 1;
+            return;
+        }
+        bool Ok = false;
+        int Value = Text.toInt(&Ok);
+        if (!Ok) {
+            Refusal = tr("%1 \"%2\" is not a whole number: the "
+                         "cell keeps its current span.")
+                          .arg(Label)
+                          .arg(Text);
+        } else if (Value < 1) {
+            Refusal = tr("%1 %2 must be 1 or more: the cell "
+                         "keeps its current span.")
+                          .arg(Label)
+                          .arg(Value);
+        } else {
+            Span = Value;
+        }
+    };
+    QString ColspanText =
+        AttributeOf(Attributes, QStringLiteral("colspan")).trimmed();
+    QString RowspanText =
+        AttributeOf(Attributes, QStringLiteral("rowspan")).trimmed();
+    ParseSpan(ColspanText, tr("Colspan"), RequestedColspan);
+    if (Refusal.isEmpty()) {
+        ParseSpan(RowspanText, tr("Rowspan"), RequestedRowspan);
+    }
+    if (Refusal.isEmpty() && GridKnown) {
+        if (Column + RequestedColspan > Frame->columns()) {
+            Refusal = tr("Colspan %1 does not fit: the cell starts "
+                         "in column %2 of a %3-column table.")
+                          .arg(RequestedColspan)
+                          .arg(Column + 1)
+                          .arg(Frame->columns());
+        } else if (Row + RequestedRowspan > Frame->rows()) {
+            Refusal = tr("Rowspan %1 does not fit: the cell starts "
+                         "in row %2 of a %3-row table.")
+                          .arg(RequestedRowspan)
+                          .arg(Row + 1)
+                          .arg(Frame->rows());
+        } else {
+            QSet<int> SeenCells;
+            for (int r = Row;
+                 r < Row + RequestedRowspan && Refusal.isEmpty(); ++r) {
+                for (int c = Column;
+                     c < Column + RequestedColspan && Refusal.isEmpty();
+                     ++c) {
+                    if (r < Row + CurrentRowspan &&
+                        c < Column + CurrentColspan) {
+                        continue;
+                    }
+                    QTextTableCell Neighbour = Frame->cellAt(r, c);
+                    if (!Neighbour.isValid()) {
+                        continue;
+                    }
+                    int FirstPos =
+                        Neighbour.firstCursorPosition().position();
+                    if (SeenCells.contains(FirstPos)) {
+                        continue;
+                    }
+                    SeenCells.insert(FirstPos);
+                    QString SpanText =
+                        c >= Column + CurrentColspan
+                            ? tr("Colspan %1").arg(RequestedColspan)
+                            : tr("Rowspan %1").arg(RequestedRowspan);
+                    if (Neighbour.rowSpan() > 1 ||
+                        Neighbour.columnSpan() > 1) {
+                        Refusal = tr("%1 would cover part of a merged "
+                                     "neighbouring cell. The span was "
+                                     "not changed.")
+                                      .arg(SpanText);
+                    } else if (!TableCellIsBlank(Neighbour)) {
+                        Refusal = tr("%1 would cover a neighbouring "
+                                     "cell that has text in it. The "
+                                     "span was not changed.")
+                                      .arg(SpanText);
+                    }
+                }
+            }
+        }
+    }
     QTextCursor Cursor(Document);
     Cursor.beginEditBlock();
     QTextBlockFormat Format = Block.blockFormat();
@@ -16214,9 +17523,21 @@ void TextEditor::ApplyTableCellAttributes(
     Cursor.setPosition(Block.position());
     Cursor.setBlockFormat(Format);
     SetCellBlockAlignment(Document, Block, Align);
+    // The grid itself must match the typed span, so the save
+    // reads it back. A refusal leaves the grid alone.
+    if (Refusal.isEmpty() && GridKnown &&
+        (RequestedColspan != CurrentColspan ||
+         RequestedRowspan != CurrentRowspan)) {
+        SyncTableCellSpan(Document, Frame, Row, Column,
+                          RequestedColspan, RequestedRowspan,
+                          CurrentColspan, CurrentRowspan);
+    }
     UpdateOptionMarkers();
     Cursor.endEditBlock();
     _TextEdit->setFocus();
+    if (!Refusal.isEmpty()) {
+        QMessageBox::warning(this, tr("Cell span"), Refusal);
+    }
 }
 
 void TextEditor::SetTablePartAnchor(int FirstBlockPos,
@@ -16490,6 +17811,83 @@ QString TextEditor::SelectedText() const
         return QString();
     }
     return Cursor.selectedText();
+}
+
+bool TextEditor::FindNext(const QString& Text)
+{
+    if (Text.isEmpty()) {
+        return false;
+    }
+    bool Found = _TextEdit->find(Text);
+    if (Found) {
+        _TextEdit->ensureCursorVisible();
+    }
+    return Found;
+}
+
+bool TextEditor::FindPrevious(const QString& Text)
+{
+    if (Text.isEmpty()) {
+        return false;
+    }
+    bool Found = _TextEdit->find(Text, QTextDocument::FindBackward);
+    if (Found) {
+        _TextEdit->ensureCursorVisible();
+    }
+    return Found;
+}
+
+bool TextEditor::FindFirst(const QString& Text)
+{
+    if (Text.isEmpty()) {
+        return false;
+    }
+    QTextCursor Cursor = _TextEdit->textCursor();
+    Cursor.setPosition(0);
+    _TextEdit->setTextCursor(Cursor);
+    return FindNext(Text);
+}
+
+bool TextEditor::FindLast(const QString& Text)
+{
+    if (Text.isEmpty()) {
+        return false;
+    }
+    QTextCursor Cursor = _TextEdit->textCursor();
+    Cursor.movePosition(QTextCursor::End);
+    _TextEdit->setTextCursor(Cursor);
+    return FindPrevious(Text);
+}
+
+int TextEditor::CursorPosition() const
+{
+    return _TextEdit->textCursor().position();
+}
+
+void TextEditor::SetCursorPosition(int Position)
+{
+    QTextDocument* Document = _TextEdit->document();
+    if (Document == nullptr) {
+        return;
+    }
+    int Max = Document->characterCount() - 1;
+    if (Max < 0) {
+        Max = 0;
+    }
+    QTextCursor Cursor = _TextEdit->textCursor();
+    Cursor.setPosition(qBound(0, Position, Max));
+    _TextEdit->setTextCursor(Cursor);
+}
+
+void TextEditor::FocusTextEdit()
+{
+    _TextEdit->setFocus();
+}
+
+void TextEditor::SetDisplayFont(const QFont& Font)
+{
+    _TextEdit->document()->setDefaultFont(Font);
+    _XmlEdit->document()->setDefaultFont(Font);
 }
 
 bool TextEditor::PickXrefForm(QWidget* Parent, const QString& Anchor,
@@ -17299,29 +18697,52 @@ void TextEditor::UpdateBlockButtons()
     // is greyed out where the cursor touches a different kind,
     // the same rule the List submenu follows, so lists cannot
     // nest and a block cannot land in two lists or in a list
-    // and code, a figure, or a table.
+    // and code, a figure, or a table. Bug 436: every button
+    // stays disabled while the draft is published and read-only.
     _BulletedButton->setEnabled(
-        !InSource && !InFigure && !InTable && (Touched.isEmpty() ||
-                      (Touched.size() == 1 &&
-                       Touched.contains(QStringLiteral("ul")))));
+        !_ReadOnly && !InSource && !InFigure && !InTable &&
+        (Touched.isEmpty() ||
+         (Touched.size() == 1 &&
+          Touched.contains(QStringLiteral("ul")))));
     _NumberedButton->setEnabled(
-        !InSource && !InFigure && !InTable && (Touched.isEmpty() ||
-                      (Touched.size() == 1 &&
-                       Touched.contains(QStringLiteral("ol")))));
+        !_ReadOnly && !InSource && !InFigure && !InTable &&
+        (Touched.isEmpty() ||
+         (Touched.size() == 1 &&
+          Touched.contains(QStringLiteral("ol")))));
     _DefinitionButton->setEnabled(
-        !InSource && !InFigure && !InTable && (Touched.isEmpty() ||
-                      (Touched.size() == 1 &&
-                       Touched.contains(QStringLiteral("dl")))));
+        !_ReadOnly && !InSource && !InFigure && !InTable &&
+        (Touched.isEmpty() ||
+         (Touched.size() == 1 &&
+          Touched.contains(QStringLiteral("dl")))));
     _BulletedButton->setChecked(Touched.contains(QStringLiteral("ul")));
     _NumberedButton->setChecked(Touched.contains(QStringLiteral("ol")));
     _DefinitionButton->setChecked(Touched.contains(QStringLiteral("dl")));
-    // The Blocks button works wherever the cursor touches no
-    // list and no table: in prose it starts the picked kind of
-    // block, and in a block of that kind it stops it. Its label
-    // names the kind the cursor is in. A
-    // table has no stop — removal lives in the right-click
-    // menu — so the button is greyed out in one, showing Table.
-    _BlocksButton->setEnabled(Touched.isEmpty() && !InTable);
+    // The Blocks button is always enabled: its menu must stay
+    // reachable from a list or a table, so the Blocks exit in
+    // the menu can pull the cursor out of one (Bug 603). Each
+    // menu action guards itself where it does not apply, so an
+    // action that cannot run there refuses instead. In prose
+    // it starts the picked kind of block, and in a block of
+    // that kind it stops it. Its label names the kind the
+    // cursor is in. A table has no stop - removal lives in the
+    // right-click menu - so the button press in one exits the
+    // table instead, showing Table. Bug 436: while the draft
+    // is published and read-only the button stays disabled,
+    // like the list buttons above.
+    _BlocksButton->setEnabled(!_ReadOnly);
+    // The Blocks exit in the menu is enabled when the cursor
+    // sits in a block it can exit: sourcecode, a figure, a
+    // container, a list, or a table. A table cell's second
+    // block carries no table kind, so a block inside any table
+    // frame counts too. In plain text it is disabled: there
+    // is nothing to exit from.
+    QTextBlock Block = Cursor.block();
+    _ExitBlockAction->setEnabled(
+        !_ReadOnly &&
+        (IsSourceCodeBlock(Block) || IsFigureBlock(Block) ||
+         IsContainerBlock(Block) || IsListBlock(Block) ||
+         IsTableBlock(Block) ||
+         TableOfBlock(_TextEdit->document(), Block) != nullptr));
     _BlocksButton->setChecked(InSource || InFigure || InTable ||
                               TouchesContainer(_TextEdit->document(), Cursor));
     QString Kind;
@@ -17883,6 +19304,22 @@ void TextEditor::OnBlocksButtonClicked()
         _TextEdit->setFocus();
         return;
     }
+    if (IsTableBlock(Cursor.block()) ||
+        TableOfBlock(Document, Cursor.block()) != nullptr) {
+        // Bug 603: the cursor sits in a table, so the press
+        // exits it: the table stays, and the cursor moves to
+        // a plain paragraph after it. A table has no stop of
+        // its own, and the button is enabled in one now so the
+        // menu stays reachable there.
+        ExitBlock();
+        return;
+    }
+    if (IsListBlock(Cursor.block())) {
+        // Bug 603: the cursor sits in a list, so the press
+        // exits it the same way.
+        ExitBlock();
+        return;
+    }
     if (TouchesFigure(Document, Cursor) ||
         TouchesSourceCode(Document, Cursor)) {
         // A selection touches a block but the cursor sits
@@ -18003,6 +19440,15 @@ void TextEditor::InsertFigure()
     // leaves a nested empty figure behind with no pop-up.
     if (TouchesFigure(Document, Cursor)) {
         EditFigure();
+        return;
+    }
+    // Bug 603: never mark a table cell or a list item as figure
+    // artwork. The Blocks menu is now reachable from a table
+    // or a list, so the Figure action there needs the same
+    // refusal InsertTable has, or picking it would corrupt the
+    // cell or the item.
+    if (TouchesTable(Document, Cursor) ||
+        !ListKindsTouched(Document, Cursor).isEmpty()) {
         return;
     }
     Cursor.beginEditBlock();
@@ -18957,6 +20403,1215 @@ void TextEditor::SetArtworkAttribute(int FirstBlockPos,
     Cursor.endEditBlock();
 }
 
+/**
+ * @brief Normalizes border lines for aasvg (Bug 419).
+ *
+ * aasvg reads each '+' in a '+-' border as a junction and
+ * draws a vertical line at it, down through the text row, and
+ * the characters that fall on that line are dropped from the
+ * SVG text -- "of" comes out as "f", and ", o" and " (" vanish,
+ * so the diagram is unreadable. The '+' in a packet diagram is
+ * a bit-boundary marker, not a junction with a vertical line.
+ * A '+' is a genuine junction only when a '|' (or another '+')
+ * sits directly above or below it in the adjacent row -- the
+ * corners, where '|' meets the border, and a nested box corner.
+ * In a border line (a line made only of '+', '-', and spaces),
+ * a '+' that is not a genuine junction is rewritten as '-',
+ * so aasvg draws no spurious vertical line and drops no text.
+ * Only the text fed to aasvg is rewritten; the ASCII version
+ * stored in the document keeps the author's border.
+ * @param AsciiText The ASCII art as stored in the document.
+ * @return The ASCII art with non-junction '+' marks rewritten.
+ */
+static QString NormalizeAasvgBorders(const QString& AsciiText)
+{
+    QStringList Lines = AsciiText.split(QLatin1Char('\n'));
+    // The junction test reads the author's lines, not lines
+    // already rewritten, so the original is kept aside.
+    const QStringList Original = Lines;
+    auto CharAt = [&](int Row, int Column) -> QChar {
+        if (Row < 0 || Row >= Original.size()) {
+            return QLatin1Char(' ');
+        }
+        if (Column < 0 || Column >= Original.at(Row).size()) {
+            return QLatin1Char(' ');
+        }
+        return Original.at(Row).at(Column);
+    };
+    for (int Row = 0; Row < Lines.size(); ++Row) {
+        QString& Line = Lines[Row];
+        // A border line is made only of '+', '-', and spaces,
+        // and holds at least one '+' to judge.
+        if (Line.isEmpty() || !Line.contains(QLatin1Char('+'))) {
+            continue;
+        }
+        bool IsBorder = true;
+        for (QChar c : Line) {
+            if (c != QLatin1Char('+') && c != QLatin1Char('-') &&
+                c != QLatin1Char(' ')) {
+                IsBorder = false;
+                break;
+            }
+        }
+        if (!IsBorder) {
+            continue;
+        }
+        for (int Column = 0; Column < Line.size(); ++Column) {
+            if (Line.at(Column) != QLatin1Char('+')) {
+                continue;
+            }
+            QChar Above = CharAt(Row - 1, Column);
+            QChar Below = CharAt(Row + 1, Column);
+            bool IsJunction = Above == QLatin1Char('|') ||
+                              Above == QLatin1Char('+') ||
+                              Below == QLatin1Char('|') ||
+                              Below == QLatin1Char('+');
+            if (!IsJunction) {
+                Line[Column] = QLatin1Char('-');
+            }
+        }
+    }
+    return Lines.join(QLatin1Char('\n'));
+}
+
+/**
+ * @brief The message shown when aasvg is not found (Bug 419).
+ *
+ * aasvg is an external command, installed by the user with npm,
+ * so the message names the install step. It is shared by the
+ * single-figure command (through RunAasvg) and the batch command
+ * (which checks before showing its confirmation), so the two
+ * never drift apart.
+ * @return The install message.
+ */
+static QString AasvgNotFoundMessage()
+{
+    return QStringLiteral(
+        "aasvg was not found on the PATH, so no SVG was generated.\n\n"
+        "Install Node.js, then install aasvg with:\n"
+        "npm install -g aasvg");
+}
+
+/**
+ * @brief Runs aasvg on ASCII art and returns its SVG output.
+ *
+ * aasvg is an npm package: it reads ASCII art on stdin and
+ * writes SVG on stdout. The executable is found on the PATH.
+ * @param AsciiText The ASCII art to convert.
+ * @param SvgBytes Receives the SVG output.
+ * @param Error Receives the failure message, empty on success.
+ * @return True when aasvg ran and produced SVG output.
+ */
+static bool RunAasvg(const QString& AsciiText, QByteArray& SvgBytes,
+                     QString& Error)
+{
+    SvgBytes.clear();
+    Error.clear();
+    QString Aasvg = QStandardPaths::findExecutable(QStringLiteral("aasvg"));
+    if (Aasvg.isEmpty()) {
+        Error = AasvgNotFoundMessage();
+        return false;
+    }
+    QProcess Process;
+    Process.start(Aasvg, QStringList());
+    if (!Process.waitForStarted(5000)) {
+        Error = QStringLiteral("aasvg could not be started: %1")
+                    .arg(Process.errorString());
+        return false;
+    }
+    Process.write(AsciiText.toUtf8());
+    Process.closeWriteChannel();
+    if (!Process.waitForFinished(10000)) {
+        Process.kill();
+        Process.waitForFinished(1000);
+        Error = QStringLiteral(
+            "aasvg did not finish within 10 seconds, so no SVG was generated.");
+        return false;
+    }
+    if (Process.exitStatus() != QProcess::NormalExit ||
+        Process.exitCode() != 0) {
+        QString Detail =
+            QString::fromUtf8(Process.readAllStandardError()).trimmed();
+        Error = Detail.isEmpty()
+                    ? QStringLiteral("aasvg failed, so no SVG was generated.")
+                    : QStringLiteral("aasvg failed, so no SVG was generated:\n\n%1")
+                          .arg(Detail);
+        return false;
+    }
+    SvgBytes = Process.readAllStandardOutput();
+    if (SvgBytes.trimmed().isEmpty()) {
+        Error = QStringLiteral(
+            "aasvg produced no output, so no SVG was generated.");
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Formats a number the way aasvg's fp does: five decimals,
+ *        trailing zeros and a trailing dot stripped.
+ * @param Value The number.
+ * @return The formatted number.
+ */
+static QString AasvgNumber(double Value)
+{
+    QString Text = QString::number(Value, 'f', 5);
+    while (Text.endsWith(QLatin1Char('0'))) {
+        Text.chop(1);
+    }
+    if (Text.endsWith(QLatin1Char('.'))) {
+        Text.chop(1);
+    }
+    return Text;
+}
+
+/**
+ * @brief Flattens one aasvg element's stylesheet rules into
+ *        presentation attributes (Bug 419).
+ *
+ * The * rule gives every element an unfilled black round-capped
+ * stroke; more specific rules below override it for text,
+ * arrowheads, and dots, and a <g> loses its stroke outright
+ * (its descendants are flattened on their own, and a stroked
+ * <g> would make its text inherit a black outline). A
+ * presentation attribute already on the element loses to every
+ * CSS rule, so the stylesheet value is written over it
+ * (notably a gray rect's own fill, which aasvg renders
+ * unfilled). The class named the stylesheet rule; the rule now
+ * lives in the attributes, so the class itself goes. Children
+ * are flattened the same way.
+ * @param Element The element; borrowed.
+ */
+static void FlattenAasvgElement(xmlNodePtr Element)
+{
+    DocDocument::SetNodeAttribute(Element, "fill",
+                                  QStringLiteral("none"));
+    DocDocument::SetNodeAttribute(Element, "stroke",
+                                  QStringLiteral("black"));
+    DocDocument::SetNodeAttribute(Element, "stroke-linecap",
+                                  QStringLiteral("round"));
+    QStringList Classes =
+        DocDocument::NodeAttribute(Element, "class")
+            .split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    if (DocDocument::NodeNameEquals(Element, "g")) {
+        // A <g> holds no drawing of its own; its stroke only
+        // matters through inheritance, and every descendant
+        // element is flattened on its own below (each gets its
+        // own stroke from the * rule, except text and
+        // arrowheads, which must have none). Leaving a black
+        // stroke on the <g> would make those descendants
+        // inherit it - aasvg wraps its text in <g class="text">,
+        // so a stroked <g> draws every letter with a black
+        // outline. The stroke attribute goes.
+        DocDocument::SetNodeAttribute(Element, "stroke", QString());
+    }
+    if (DocDocument::NodeNameEquals(Element, "text")) {
+        // text { font: 13px monospace; text-anchor: middle;
+        // fill: black; stroke: none; } - the font size is for
+        // aasvg's default scale (8); the editor runs plain aasvg.
+        // "none" is not a valid rfc-color in SVG-1.2-RFC, so the
+        // stroke the * rule wrote is removed instead of being
+        // set to "none" - an SVG element with no stroke
+        // attribute draws no stroke, which renders the same.
+        DocDocument::SetNodeAttribute(Element, "fill",
+                                      QStringLiteral("black"));
+        DocDocument::SetNodeAttribute(Element, "stroke", QString());
+        DocDocument::SetNodeAttribute(Element, "font-family",
+                                      QStringLiteral("monospace"));
+        DocDocument::SetNodeAttribute(Element, "font-size",
+                                      QStringLiteral("13"));
+        DocDocument::SetNodeAttribute(Element, "text-anchor",
+                                      QStringLiteral("middle"));
+        if (Classes.contains(QStringLiteral("b"))) {
+            // The grammar allows only normal, bold, bolder,
+            // lighter for font-weight - "700" is not valid.
+            DocDocument::SetNodeAttribute(Element, "font-weight",
+                                          QStringLiteral("bold"));
+        }
+        if (Classes.contains(QStringLiteral("i"))) {
+            DocDocument::SetNodeAttribute(Element, "font-style",
+                                          QStringLiteral("italic"));
+        }
+    }
+    if ((DocDocument::NodeNameEquals(Element, "polygon") &&
+         Classes.contains(QStringLiteral("arrowhead"))) ||
+        Classes.contains(QStringLiteral("triangle"))) {
+        // polygon.arrowhead, .triangle { fill: black; stroke: none; }
+        // As for text above, "none" is not a valid rfc-color,
+        // so the stroke attribute is removed rather than set.
+        DocDocument::SetNodeAttribute(Element, "fill",
+                                      QStringLiteral("black"));
+        DocDocument::SetNodeAttribute(Element, "stroke", QString());
+    }
+    if (Classes.contains(QStringLiteral("dashed"))) {
+        DocDocument::SetNodeAttribute(Element, "stroke-dasharray",
+                                      QStringLiteral("3,6"));
+    }
+    if (Classes.contains(QStringLiteral("dot"))) {
+        // .dot.closed { fill: black; } .dot.open/.xor { fill: white; }
+        // .dot.dotted { fill: white; stroke-dasharray: 0,<gap>; }
+        // .dot.shaded { fill: #666; } - aasvg's grey, but the
+        // SVG-1.2-RFC grammar allows no grey (rfc-color is
+        // black, white, #000000, #FFFFFF, #ffffff, currentColor,
+        // inherit), so a shaded dot is filled black: it stays
+        // visible and the figure validates, at the cost of the
+        // grey shade. The gap is Ramanujan's circumference over
+        // its rounded half, as aasvg computes it.
+        if (Classes.contains(QStringLiteral("closed"))) {
+            DocDocument::SetNodeAttribute(Element, "fill",
+                                          QStringLiteral("black"));
+        } else if (Classes.contains(QStringLiteral("open")) ||
+                   Classes.contains(QStringLiteral("xor"))) {
+            DocDocument::SetNodeAttribute(Element, "fill",
+                                          QStringLiteral("white"));
+        } else if (Classes.contains(QStringLiteral("dotted"))) {
+            DocDocument::SetNodeAttribute(Element, "fill",
+                                          QStringLiteral("white"));
+            double A = 0.0;
+            double B = 0.0;
+            double R = DocDocument::NodeAttribute(Element, "r").toDouble();
+            if (R > 0.0) {
+                A = R;
+                B = R;
+            } else {
+                A = DocDocument::NodeAttribute(Element, "rx").toDouble();
+                B = DocDocument::NodeAttribute(Element, "ry").toDouble();
+            }
+            if (A > 0.0 && B > 0.0) {
+                double Larger = A > B ? A : B;
+                double Smaller = A > B ? B : A;
+                double Circumference =
+                    3.141592653589793 *
+                    ((3.0 * (Larger + Smaller)) -
+                     std::sqrt((3.0 * Larger + Smaller) *
+                               (Larger + 3.0 * Smaller)));
+                double Divisor = std::round(Circumference / 2.0);
+                if (Divisor < 1.0) {
+                    Divisor = 1.0;
+                }
+                DocDocument::SetNodeAttribute(
+                    Element, "stroke-dasharray",
+                    QStringLiteral("0,") +
+                        AasvgNumber(Circumference / Divisor));
+            }
+        } else if (Classes.contains(QStringLiteral("shaded"))) {
+            DocDocument::SetNodeAttribute(Element, "fill",
+                                          QStringLiteral("black"));
+        }
+    }
+    DocDocument::SetNodeAttribute(Element, "class", QString());
+    for (xmlNodePtr Child = Element->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type == XML_ELEMENT_NODE) {
+            FlattenAasvgElement(Child);
+        }
+    }
+}
+
+/**
+ * @brief Flattens aasvg's stylesheet into presentation attributes
+ *        (Bug 419).
+ *
+ * aasvg styles its output with a <style> element, which the
+ * SVG-1.2-RFC grammar in v3.rng does not allow inside <svg>,
+ * so a generated figure would fail the editor's Validate. The
+ * <style> element is removed and its rules are written as
+ * presentation attributes on the elements, so the SVG keeps
+ * rendering the same and validates. The values match aasvg's
+ * default invocation (scale 8, stroke width 1), which is how
+ * the editor runs it, and use the light-mode colors (black on
+ * white) because RFC output and the viewer are
+ * light-background. The class attributes go too: they only
+ * named stylesheet rules, and the rules now live in the
+ * attributes.
+ * @param Svg The <svg> element from aasvg; borrowed. Its
+ *        <style> child is removed and its descendants gain
+ *        presentation attributes.
+ */
+static void FlattenAasvgStyle(xmlNodePtr Svg)
+{
+    if (Svg == nullptr) {
+        return;
+    }
+    for (xmlNodePtr Child = Svg->children; Child != nullptr;) {
+        xmlNodePtr Next = Child->next;
+        if (Child->type == XML_ELEMENT_NODE &&
+            DocDocument::NodeNameEquals(Child, "style")) {
+            xmlUnlinkNode(Child);
+            xmlFreeNode(Child);
+        }
+        Child = Next;
+    }
+    // The root's class only scoped the stylesheet.
+    DocDocument::SetNodeAttribute(Svg, "class", QString());
+    for (xmlNodePtr Child = Svg->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type == XML_ELEMENT_NODE) {
+            FlattenAasvgElement(Child);
+        }
+    }
+}
+
+/**
+ * @brief Generates an SVG version for a figure node in the model (Bug 419).
+ *
+ * This is the shared model half of the single-figure command
+ * (GenerateSvgForFigure) and the batch command
+ * (GenerateSvgForAllFigures): it runs aasvg on the ASCII text
+ * (with the borders normalized so aasvg drops no characters),
+ * flattens the SVG's <style> into presentation attributes, and
+ * places the SVG version on the figure node - replacing the SVG
+ * version already there, or adding one (wrapping a lone ASCII
+ * version in an <artset> first). Every non-SVG version that
+ * lacks a type is stamped type="ascii-art", so the artset is
+ * complete for xml2rfc. It touches only the model node: no
+ * dialog, no text editor, no visible region. The caller owns
+ * the figure node and frees it when it is a detached copy; when
+ * the node is part of the live model it is left in place, and
+ * when a bare artwork is wrapped the new artset takes its place
+ * in the parent, so the document keeps its order.
+ * @param FigureNode The <figure>, <artset>, or <artwork> node;
+ *        borrowed; updated to the new <artset> when a bare
+ *        artwork is wrapped.
+ * @param AsciiText The ASCII art to convert.
+ * @param Regenerated Receives true when an existing SVG version
+ *        was replaced, false when one was added.
+ * @param SvgIndex Receives the index of the SVG version in
+ *        FigureVersionNodes(FigureNode) after placement, or -1
+ *        on failure.
+ * @param Error Receives the failure message, empty on success.
+ * @return True when an SVG version was placed.
+ */
+static bool GenerateSvgForFigureNode(xmlNodePtr& FigureNode,
+                                     const QString& AsciiText,
+                                     bool& Regenerated, int& SvgIndex,
+                                     QString& Error)
+{
+    Regenerated = false;
+    SvgIndex = -1;
+    Error.clear();
+    if (FigureNode == nullptr) {
+        Error = QStringLiteral("There is no figure to generate an SVG version for.");
+        return false;
+    }
+    if (AsciiText.trimmed().isEmpty()) {
+        Error = QStringLiteral("The ASCII artwork is empty, so there is nothing to convert.");
+        return false;
+    }
+    QByteArray SvgBytes;
+    // The ASCII version keeps the author's border; only the
+    // text fed to aasvg is normalized (Bug 419: a '+-' border
+    // makes aasvg drop characters from the SVG text).
+    if (!RunAasvg(NormalizeAasvgBorders(AsciiText), SvgBytes, Error)) {
+        return false;
+    }
+    xmlNodePtr SvgElement = nullptr;
+    if (!FragmentNodeFromXml(QString::fromUtf8(SvgBytes), SvgElement) ||
+        !DocDocument::NodeNameEquals(SvgElement, "svg")) {
+        if (SvgElement != nullptr) {
+            xmlFreeNode(SvgElement);
+        }
+        Error = QStringLiteral("aasvg produced output that is not an SVG document, so no SVG was generated.");
+        return false;
+    }
+    // aasvg styles its output with a <style> element, which the
+    // SVG-1.2-RFC grammar in v3.rng does not allow, so the style
+    // is flattened into presentation attributes first.
+    FlattenAasvgStyle(SvgElement);
+    QVector<xmlNodePtr> Versions = FigureVersionNodes(FigureNode);
+    // Find the SVG version, if the artset already has one.
+    int Found = -1;
+    for (int i = 0; i < Versions.size(); ++i) {
+        if (ArtworkNodeIsSvg(Versions[i])) {
+            Found = i;
+            break;
+        }
+    }
+    if (Found >= 0) {
+        // Replace the SVG version's content with the new drawing.
+        DocDocument::ClearChildren(Versions[Found]);
+        xmlAddChild(Versions[Found], SvgElement);
+        if (DocDocument::NodeAttribute(Versions[Found], "type").isEmpty()) {
+            DocDocument::SetNodeAttribute(Versions[Found], "type", QStringLiteral("svg"));
+        }
+        SvgIndex = Found;
+        Regenerated = true;
+    } else {
+        // No SVG version yet: make one and add it to the artset.
+        xmlNodePtr SvgArtwork = NewNode("artwork");
+        DocDocument::SetNodeAttribute(SvgArtwork, "type", QStringLiteral("svg"));
+        xmlAddChild(SvgArtwork, SvgElement);
+        xmlNodePtr Artset = nullptr;
+        if (DocDocument::NodeNameEquals(FigureNode, "artset")) {
+            Artset = FigureNode;
+        } else {
+            Artset = DocDocument::ChildElement(FigureNode, "artset");
+        }
+        if (Artset != nullptr) {
+            xmlAddChild(Artset, SvgArtwork);
+            SvgIndex = FigureVersionNodes(FigureNode).size() - 1;
+        } else if (DocDocument::NodeNameEquals(FigureNode, "figure")) {
+            // A figure holding one ASCII version: wrap the
+            // versions in an <artset> holding them and the new
+            // SVG version.
+            Artset = NewNode("artset");
+            for (xmlNodePtr Version : Versions) {
+                xmlUnlinkNode(Version);
+                xmlAddChild(Artset, Version);
+            }
+            xmlAddChild(Artset, SvgArtwork);
+            xmlAddChild(FigureNode, Artset);
+            SvgIndex = FigureVersionNodes(FigureNode).size() - 1;
+        } else {
+            // A bare artwork: wrap it in an artset the same way.
+            // When the artwork is part of the live model, the
+            // artset takes its place in the parent, so the
+            // document keeps its order; when it is a detached
+            // copy (the single-figure command) it has no parent
+            // and the artset simply becomes the node.
+            xmlNodePtr Parent = FigureNode->parent;
+            xmlNodePtr Next = FigureNode->next;
+            Artset = NewNode("artset");
+            for (xmlNodePtr Version : Versions) {
+                xmlUnlinkNode(Version);
+                xmlAddChild(Artset, Version);
+            }
+            xmlAddChild(Artset, SvgArtwork);
+            SvgIndex = FigureVersionNodes(Artset).size() - 1;
+            if (Parent != nullptr) {
+                if (Next != nullptr) {
+                    xmlAddPrevSibling(Next, Artset);
+                } else {
+                    xmlAddChild(Parent, Artset);
+                }
+            }
+            FigureNode = Artset;
+        }
+        Regenerated = false;
+    }
+    // Bug 419 (xml2rfc): an <artset> needs the ASCII version
+    // labelled, or the text output cannot find it. Stamp
+    // type="ascii-art" on every non-SVG version that lacks a
+    // type. A version already typed (for example "ascii-art"
+    // from a previous run) is left alone.
+    for (xmlNodePtr Version : FigureVersionNodes(FigureNode)) {
+        if (!ArtworkNodeIsSvg(Version) &&
+            DocDocument::NodeAttribute(Version, "type").isEmpty()) {
+            DocDocument::SetNodeAttribute(Version, "type", QStringLiteral("ascii-art"));
+        }
+    }
+    return true;
+}
+
+void TextEditor::GenerateSvgForFigure(int FirstBlockPos)
+{
+    QTextDocument* Document = _TextEdit->document();
+    QTextBlock Block = Document->findBlock(FirstBlockPos);
+    if (!IsFigureBlock(Block)) {
+        return;
+    }
+    QVector<QTextBlock> Region = FigureRegionBlocks(Block);
+    if (Region.isEmpty()) {
+        return;
+    }
+    QString Kind = FigureKindOf(Region.first());
+    int Group = Region.first().blockFormat()
+                    .property(DocFigureGroupProperty)
+                    .toInt();
+    xmlNodePtr FigureNode = nullptr;
+    int Visible = 0;
+    if (!FigurePayloadOf(Region.first(), FigureNode, Visible)) {
+        return;
+    }
+    QVector<xmlNodePtr> Versions = FigureVersionNodes(FigureNode);
+    if (Visible < 0 || Visible >= Versions.size()) {
+        xmlFreeNode(FigureNode);
+        return;
+    }
+    // The SVG version is generated, never edited: generating
+    // from the SVG placeholder has nothing to convert.
+    if (ArtworkNodeIsSvg(Versions[Visible])) {
+        xmlFreeNode(FigureNode);
+        return;
+    }
+    // The text showing is saved into its version first, so the
+    // generator reads the text as edited, not as last switched
+    // (the same save as OnVersionPickerChanged).
+    QStringList Lines;
+    for (const QTextBlock& RegionBlock : Region) {
+        if (FigureRoleOf(RegionBlock) != QLatin1String("caption")) {
+            Lines.append(CodeTextOf(RegionBlock));
+        }
+    }
+    QString AsciiText = Lines.join(QLatin1Char('\n'));
+    if (AsciiText.trimmed().isEmpty()) {
+        xmlFreeNode(FigureNode);
+        QMessageBox::information(
+            this, tr("Generate SVG"),
+            tr("The ASCII artwork is empty, so there is nothing to convert."));
+        return;
+    }
+    DocDocument::SetNodeText(Versions[Visible], AsciiText);
+    // The shared model half (also used by the batch command
+    // GenerateSvgForAllFigures): run aasvg, flatten the style,
+    // and place or replace the SVG version on the figure node.
+    int SvgIndex = -1;
+    bool Regenerated = false;
+    QString Error;
+    if (!GenerateSvgForFigureNode(FigureNode, AsciiText, Regenerated,
+                                  SvgIndex, Error)) {
+        xmlFreeNode(FigureNode);
+        QMessageBox::warning(this, tr("Generate SVG"), Error);
+        return;
+    }
+    // A bare artwork wrapped in an artset changes the region's
+    // kind (the helper updates FigureNode to the new artset).
+    if (DocDocument::NodeNameEquals(FigureNode, "artset") &&
+        Kind != QStringLiteral("artset")) {
+        Kind = QStringLiteral("artset");
+    }
+    QVariant Payload = FigureToVariant(FigureNode, SvgIndex);
+    // The artwork span is replaced with the placeholder for the
+    // new SVG version (the same rebuild as
+    // OnVersionPickerChanged, showing the version just made).
+    QTextCursor Edit(Document);
+    Edit.beginEditBlock();
+    QTextBlock FirstArt;
+    QTextBlock LastArt;
+    for (const QTextBlock& RegionBlock : Region) {
+        if (FigureRoleOf(RegionBlock) != QLatin1String("caption")) {
+            if (!FirstArt.isValid()) {
+                FirstArt = RegionBlock;
+            }
+            LastArt = RegionBlock;
+        }
+    }
+    if (FirstArt.isValid()) {
+        Edit.setPosition(FirstArt.position());
+        Edit.setPosition(LastArt.position() + LastArt.length() - 1,
+                         QTextCursor::KeepAnchor);
+        Edit.removeSelectedText();
+    } else {
+        Edit.setPosition(Region.last().position());
+        Edit.movePosition(QTextCursor::EndOfBlock);
+        Edit.insertBlock();
+    }
+    SetFigureProperties(Edit, Kind, Group,
+                        QStringLiteral("artwork"), Payload);
+    Edit.setCharFormat(CodeCharFormat());
+    Edit.insertText(SvgPlaceholderText());
+    xmlFreeNode(FigureNode);
+    // Every block of the region carries the new payload, so the
+    // figure reads back with the SVG version in it.
+    QVector<QTextBlock> After = FigureRegionBlocks(Edit.block());
+    for (const QTextBlock& RegionBlock : After) {
+        QTextCursor At(Document);
+        At.setPosition(RegionBlock.position());
+        QTextBlockFormat Format = At.blockFormat();
+        Format.setProperty(DocFigurePayloadProperty, Payload);
+        At.setBlockFormat(Format);
+    }
+    Edit.endEditBlock();
+    QTextCursor Cursor = _TextEdit->textCursor();
+    for (const QTextBlock& RegionBlock : After) {
+        if (FigureRoleOf(RegionBlock) != QLatin1String("caption")) {
+            Cursor.setPosition(RegionBlock.position());
+            break;
+        }
+    }
+    _TextEdit->setTextCursor(Cursor);
+    UpdateBlockButtons();
+    _TextEdit->setFocus();
+    emit StatusMessageRequested(
+        tr("Generated the SVG version with aasvg."));
+}
+
+/**
+ * @brief Collects the document's figure nodes, in document order (Bug 419).
+ *
+ * A figure is a <figure> element, a top-level <artset> (one
+ * whose parent is not a <figure>, as made by wrapping a bare
+ * artwork), or a bare <artwork> (one whose parent is neither a
+ * <figure> nor an <artset>). A collected figure is not descended
+ * into: its <artwork> versions belong to it, not to the batch
+ * as separate figures.
+ * @param Node The node to walk from; borrowed.
+ * @param Figures Receives the figure nodes, in document order; borrowed.
+ */
+static void CollectFigureNodes(xmlNodePtr Node, QVector<xmlNodePtr>& Figures)
+{
+    if (Node == nullptr) {
+        return;
+    }
+    for (xmlNodePtr Child = Node->children; Child != nullptr; Child = Child->next) {
+        if (Child->type != XML_ELEMENT_NODE) {
+            continue;
+        }
+        if (DocDocument::NodeNameEquals(Child, "figure")) {
+            Figures.append(Child);
+            continue;
+        }
+        if (DocDocument::NodeNameEquals(Child, "artset") &&
+            !DocDocument::NodeNameEquals(Node, "figure")) {
+            Figures.append(Child);
+            continue;
+        }
+        if (DocDocument::NodeNameEquals(Child, "artwork") &&
+            !DocDocument::NodeNameEquals(Node, "figure") &&
+            !DocDocument::NodeNameEquals(Node, "artset")) {
+            Figures.append(Child);
+            continue;
+        }
+        CollectFigureNodes(Child, Figures);
+    }
+}
+
+/**
+ * @brief The display name of a figure for the batch lists (Bug 419).
+ *
+ * The title is the <name> child of a <figure>; an artset or a
+ * bare artwork carries no <name>, so its anchor (or nothing)
+ * is used instead. The form is "Title (anchor)" when both are
+ * present, the title alone, the anchor alone, or "Untitled
+ * figure" when neither is present.
+ * @param FigureNode The <figure>, <artset>, or <artwork> node; borrowed.
+ * @return The display name.
+ */
+static QString FigureSvgBatchDisplayName(xmlNodePtr FigureNode)
+{
+    QString Title;
+    QString Anchor = DocDocument::NodeAttribute(FigureNode, "anchor").trimmed();
+    if (DocDocument::NodeNameEquals(FigureNode, "figure")) {
+        xmlNodePtr NameNode = DocDocument::ChildElement(FigureNode, "name");
+        if (NameNode != nullptr) {
+            Title = DocDocument::NodeText(NameNode).trimmed();
+        }
+    }
+    if (!Title.isEmpty() && !Anchor.isEmpty()) {
+        return Title + QStringLiteral(" (") + Anchor + QStringLiteral(")");
+    }
+    if (!Title.isEmpty()) {
+        return Title;
+    }
+    if (!Anchor.isEmpty()) {
+        return Anchor;
+    }
+    return QStringLiteral("Untitled figure");
+}
+
+/**
+ * @brief The key identifying a figure for the view switch (Bug 419).
+ *
+ * The key is the figure's anchor when it has one, else its
+ * title. An <artset> made by wrapping a bare artwork carries no
+ * anchor of its own: the anchor lives on the artwork inside
+ * it, so the first version's anchor is used for such an artset.
+ * A figure with neither has no key and is not switched to show
+ * its SVG version after the reload (it keeps showing its ASCII
+ * version until the user switches it with the picker); its SVG
+ * version is still generated in the model.
+ * @param FigureNode The <figure>, <artset>, or <artwork> node; borrowed.
+ * @return The key, empty when the figure has neither an anchor nor a title.
+ */
+static QString FigureSvgBatchKey(xmlNodePtr FigureNode)
+{
+    QString Anchor = DocDocument::NodeAttribute(FigureNode, "anchor").trimmed();
+    if (!Anchor.isEmpty()) {
+        return Anchor;
+    }
+    if (DocDocument::NodeNameEquals(FigureNode, "figure")) {
+        xmlNodePtr NameNode = DocDocument::ChildElement(FigureNode, "name");
+        if (NameNode != nullptr) {
+            return DocDocument::NodeText(NameNode).trimmed();
+        }
+    }
+    // An <artset> made by wrapping a bare artwork carries no
+    // anchor of its own: the anchor lives on the artwork inside
+    // it. Use the first version's anchor, so the figure is
+    // still found for the view switch.
+    if (DocDocument::NodeNameEquals(FigureNode, "artset")) {
+        for (xmlNodePtr Version : FigureVersionNodes(FigureNode)) {
+            QString VersionAnchor =
+                DocDocument::NodeAttribute(Version, "anchor").trimmed();
+            if (!VersionAnchor.isEmpty()) {
+                return VersionAnchor;
+            }
+        }
+    }
+    return QString();
+}
+
+/**
+ * @brief One figure classified for the batch command (Bug 419).
+ *
+ * Node is the figure's <figure>, <artset>, or <artwork> node
+ * in the live model; AsciiText is the first ASCII version
+ * holding text (an artset holds versions of the same artwork,
+ * so one SVG version is made per figure); Regenerate is true
+ * when an SVG version already exists and will be replaced.
+ */
+struct FigureSvgBatchEntry
+{
+    xmlNodePtr Node = nullptr;
+    QString Display;
+    QString Key;
+    QString AsciiText;
+    bool Regenerate = false;
+};
+
+bool TextEditor::GenerateSvgForAllFigures(QStringList& ShownKeys)
+{
+    ShownKeys.clear();
+    xmlNodePtr Rfc = (_Document != nullptr) ? _Document->RfcNode() : nullptr;
+    if (Rfc == nullptr) {
+        QMessageBox::information(this, tr("Generate SVG for All Figures"),
+                                 tr("Open a draft first."));
+        return false;
+    }
+    // aasvg must be found before anything is listed: without it
+    // nothing can be generated, so the install message is shown
+    // and the run stops here (no confirmation, no conversion).
+    if (QStandardPaths::findExecutable(QStringLiteral("aasvg")).isEmpty()) {
+        QMessageBox::warning(this, tr("Generate SVG for All Figures"),
+                             AasvgNotFoundMessage());
+        return false;
+    }
+    QVector<xmlNodePtr> FigureNodes;
+    CollectFigureNodes(Rfc, FigureNodes);
+    QVector<FigureSvgBatchEntry> ToConvert;
+    int Skipped = 0;
+    for (xmlNodePtr FigureNode : FigureNodes) {
+        FigureSvgBatchEntry Entry;
+        Entry.Node = FigureNode;
+        Entry.Display = FigureSvgBatchDisplayName(FigureNode);
+        Entry.Key = FigureSvgBatchKey(FigureNode);
+        bool HasSvg = false;
+        for (xmlNodePtr Version : FigureVersionNodes(FigureNode)) {
+            if (ArtworkNodeIsSvg(Version)) {
+                HasSvg = true;
+                continue;
+            }
+            if (Entry.AsciiText.isEmpty()) {
+                QString Text = DocDocument::NodeText(Version);
+                if (!Text.trimmed().isEmpty()) {
+                    Entry.AsciiText = Text;
+                }
+            }
+        }
+        if (Entry.AsciiText.isEmpty()) {
+            ++Skipped;
+            continue;
+        }
+        Entry.Regenerate = HasSvg;
+        ToConvert.append(Entry);
+    }
+    if (ToConvert.isEmpty()) {
+        QMessageBox::information(this, tr("Generate SVG for All Figures"),
+            tr("No ASCII artwork was found, so there is nothing to convert."));
+        return false;
+    }
+    // The confirmation lists what the run is about to do, so the
+    // list can be checked before anything is converted.
+    QStringList GenerateNames;
+    QStringList RegenerateNames;
+    for (const FigureSvgBatchEntry& Entry : ToConvert) {
+        if (Entry.Regenerate) {
+            RegenerateNames.append(Entry.Display);
+        } else {
+            GenerateNames.append(Entry.Display);
+        }
+    }
+    QString ConfirmText;
+    if (!GenerateNames.isEmpty()) {
+        ConfirmText += tr("The following figures will have a new SVG version generated:\n");
+        for (const QString& Display : GenerateNames) {
+            ConfirmText += QStringLiteral("- ") + Display + QStringLiteral("\n");
+        }
+        ConfirmText += QStringLiteral("\n");
+    }
+    if (!RegenerateNames.isEmpty()) {
+        ConfirmText += tr("The following figures will have their existing SVG version regenerated:\n");
+        for (const QString& Display : RegenerateNames) {
+            ConfirmText += QStringLiteral("- ") + Display + QStringLiteral("\n");
+        }
+        ConfirmText += QStringLiteral("\n");
+    }
+    if (Skipped > 0) {
+        ConfirmText += (Skipped == 1)
+            ? tr("1 figure will be skipped (it has no ASCII version to convert).\n")
+            : tr("%1 figures will be skipped (they have no ASCII version to convert).\n").arg(Skipped);
+    }
+    QDialog ConfirmDialog(this);
+    ConfirmDialog.setWindowTitle(tr("Generate SVG for All Figures"));
+    QTextEdit* ConfirmList = new QTextEdit(&ConfirmDialog);
+    ConfirmList->setPlainText(ConfirmText);
+    ConfirmList->setReadOnly(true);
+    ConfirmList->setMinimumSize(480, 300);
+    QDialogButtonBox* ConfirmButtons = new QDialogButtonBox(&ConfirmDialog);
+    QPushButton* GenerateButton =
+        ConfirmButtons->addButton(tr("Generate"), QDialogButtonBox::AcceptRole);
+    ConfirmButtons->addButton(QDialogButtonBox::Cancel);
+    GenerateButton->setDefault(true);
+    connect(ConfirmButtons, &QDialogButtonBox::accepted,
+            &ConfirmDialog, &QDialog::accept);
+    connect(ConfirmButtons, &QDialogButtonBox::rejected,
+            &ConfirmDialog, &QDialog::reject);
+    QVBoxLayout* ConfirmLayout = new QVBoxLayout(&ConfirmDialog);
+    ConfirmLayout->addWidget(ConfirmList);
+    ConfirmLayout->addWidget(ConfirmButtons);
+    if (ConfirmDialog.exec() != QDialog::Accepted) {
+        // Cancel: nothing is converted.
+        return false;
+    }
+    // Convert the listed figures, in document order. A figure
+    // whose generation fails is recorded and the run continues
+    // with the rest; there is no dialog per failure, only the
+    // summary at the end.
+    int Generated = 0;
+    int Regenerated = 0;
+    QStringList Failed;
+    for (const FigureSvgBatchEntry& Entry : ToConvert) {
+        xmlNodePtr FigureNode = Entry.Node;
+        bool WasRegenerated = false;
+        int SvgIndex = -1;
+        QString Error;
+        if (!GenerateSvgForFigureNode(FigureNode, Entry.AsciiText,
+                                      WasRegenerated, SvgIndex, Error)) {
+            Failed.append(Entry.Display + QStringLiteral(": ") + Error);
+            continue;
+        }
+        if (WasRegenerated) {
+            ++Regenerated;
+        } else {
+            ++Generated;
+        }
+        if (!Entry.Key.isEmpty()) {
+            ShownKeys.append(Entry.Key);
+        }
+    }
+    // One summary for the whole run: the counts, and the
+    // figures that failed with the reason for each.
+    QString SummaryText;
+    if (Generated > 0) {
+        SummaryText += (Generated == 1)
+            ? tr("Generated a new SVG version for 1 figure.\n")
+            : tr("Generated a new SVG version for %1 figures.\n").arg(Generated);
+    }
+    if (Regenerated > 0) {
+        SummaryText += (Regenerated == 1)
+            ? tr("Regenerated the SVG version for 1 figure.\n")
+            : tr("Regenerated the SVG version for %1 figures.\n").arg(Regenerated);
+    }
+    if (Skipped > 0) {
+        SummaryText += (Skipped == 1)
+            ? tr("Skipped 1 figure (it has no ASCII version to convert).\n")
+            : tr("Skipped %1 figures (they have no ASCII version to convert).\n").arg(Skipped);
+    }
+    if (!Failed.isEmpty()) {
+        SummaryText += (Failed.size() == 1)
+            ? tr("Failed to generate the SVG version for 1 figure:\n")
+            : tr("Failed to generate the SVG version for %1 figures:\n").arg(Failed.size());
+        for (const QString& Failure : Failed) {
+            SummaryText += QStringLiteral("- ") + Failure + QStringLiteral("\n");
+        }
+    }
+    QDialog SummaryDialog(this);
+    SummaryDialog.setWindowTitle(tr("Generate SVG for All Figures"));
+    QTextEdit* SummaryList = new QTextEdit(&SummaryDialog);
+    SummaryList->setPlainText(SummaryText);
+    SummaryList->setReadOnly(true);
+    SummaryList->setMinimumSize(480, 300);
+    QDialogButtonBox* SummaryButtons =
+        new QDialogButtonBox(QDialogButtonBox::Close, &SummaryDialog);
+    connect(SummaryButtons, &QDialogButtonBox::rejected,
+            &SummaryDialog, &QDialog::reject);
+    QVBoxLayout* SummaryLayout = new QVBoxLayout(&SummaryDialog);
+    SummaryLayout->addWidget(SummaryList);
+    SummaryLayout->addWidget(SummaryButtons);
+    SummaryDialog.exec();
+    if (Generated + Regenerated > 0) {
+        emit StatusMessageRequested(
+            (Generated + Regenerated == 1)
+                ? tr("Generated the SVG version for 1 figure.")
+                : tr("Generated the SVG version for %1 figures.")
+                      .arg(Generated + Regenerated));
+    }
+    return Generated + Regenerated > 0;
+}
+
+void TextEditor::ShowSvgVersionsForFigures(const QStringList& Keys)
+{
+    if (Keys.isEmpty()) {
+        return;
+    }
+    QTextDocument* Document = _TextEdit->document();
+    // Collect the figure regions and their keys, then switch
+    // the matching ones from the last to the first: switching a
+    // figure to its SVG version shrinks its region to one block,
+    // so earlier regions keep their positions. The showing text
+    // needs no save first: the section was reloaded from the
+    // model, so the ASCII text showing is already the model's.
+    struct FigureRegion
+    {
+        QTextBlock First;
+        QString Key;
+    };
+    QVector<FigureRegion> Regions;
+    for (QTextBlock Block = Document->begin(); Block.isValid();
+         Block = Block.next()) {
+        if (!IsFigureBlock(Block)) {
+            continue;
+        }
+        QVector<QTextBlock> Region = FigureRegionBlocks(Block);
+        if (Region.isEmpty()) {
+            continue;
+        }
+        xmlNodePtr FigureNode = nullptr;
+        int Visible = 0;
+        if (!FigurePayloadOf(Region.first(), FigureNode, Visible)) {
+            continue;
+        }
+        QString Key = FigureSvgBatchKey(FigureNode);
+        xmlFreeNode(FigureNode);
+        if (Key.isEmpty()) {
+            continue;
+        }
+        FigureRegion RegionEntry;
+        RegionEntry.First = Region.first();
+        RegionEntry.Key = Key;
+        Regions.append(RegionEntry);
+        // Skip to the end of this region (its blocks are not
+        // separate figures).
+        Block = Region.last();
+    }
+    for (int i = Regions.size() - 1; i >= 0; --i) {
+        if (!Keys.contains(Regions[i].Key)) {
+            continue;
+        }
+        // Rebuild this region to show its SVG version (the same
+        // rebuild as switching versions with the picker).
+        QTextBlock Block = Regions[i].First;
+        xmlNodePtr FigureNode = nullptr;
+        int Visible = 0;
+        if (!FigurePayloadOf(Block, FigureNode, Visible)) {
+            continue;
+        }
+        QVector<xmlNodePtr> Versions = FigureVersionNodes(FigureNode);
+        int SvgIndex = -1;
+        for (int j = 0; j < Versions.size(); ++j) {
+            if (ArtworkNodeIsSvg(Versions[j])) {
+                SvgIndex = j;
+                break;
+            }
+        }
+        if (SvgIndex < 0 || SvgIndex == Visible) {
+            xmlFreeNode(FigureNode);
+            continue;
+        }
+        QString Kind = FigureKindOf(Block);
+        int Group = Block.blockFormat()
+                        .property(DocFigureGroupProperty)
+                        .toInt();
+        QVariant Payload = FigureToVariant(FigureNode, SvgIndex);
+        QTextCursor Edit(Document);
+        Edit.beginEditBlock();
+        QTextBlock FirstArt;
+        QTextBlock LastArt;
+        QVector<QTextBlock> Region = FigureRegionBlocks(Block);
+        for (const QTextBlock& RegionBlock : Region) {
+            if (FigureRoleOf(RegionBlock) != QLatin1String("caption")) {
+                if (!FirstArt.isValid()) {
+                    FirstArt = RegionBlock;
+                }
+                LastArt = RegionBlock;
+            }
+        }
+        if (FirstArt.isValid()) {
+            Edit.setPosition(FirstArt.position());
+            Edit.setPosition(LastArt.position() + LastArt.length() - 1,
+                             QTextCursor::KeepAnchor);
+            Edit.removeSelectedText();
+        } else {
+            Edit.setPosition(Region.last().position());
+            Edit.movePosition(QTextCursor::EndOfBlock);
+            Edit.insertBlock();
+        }
+        SetFigureProperties(Edit, Kind, Group,
+                            QStringLiteral("artwork"), Payload);
+        Edit.setCharFormat(CodeCharFormat());
+        Edit.insertText(SvgPlaceholderText());
+        xmlFreeNode(FigureNode);
+        QVector<QTextBlock> After = FigureRegionBlocks(Edit.block());
+        for (const QTextBlock& RegionBlock : After) {
+            QTextCursor At(Document);
+            At.setPosition(RegionBlock.position());
+            QTextBlockFormat Format = At.blockFormat();
+            Format.setProperty(DocFigurePayloadProperty, Payload);
+            At.setBlockFormat(Format);
+        }
+        Edit.endEditBlock();
+    }
+    UpdateBlockButtons();
+}
+
+/**
+ * @brief Shows SVG bytes in a view-only pop-up (Bug 419 v4).
+ *
+ * The shared dialog behind ViewSvgForFigure and
+ * ViewSvgVersionForFigure: the SVG renders with QtSvg in a
+ * scroll area, with a Close button, fitting the SVG capped
+ * so a large drawing does not cover the screen. A failed
+ * load warns and shows nothing.
+ * @param Parent The dialog's parent widget.
+ * @param SvgBytes The SVG document bytes.
+ */
+static void ShowSvgViewer(QWidget* Parent, const QByteArray& SvgBytes)
+{
+    QDialog Dialog(Parent);
+    Dialog.setWindowTitle(QObject::tr("SVG artwork"));
+    QSvgWidget* Viewer = new QSvgWidget(&Dialog);
+    // QSvgWidget::load returns void in Qt 6 (it is QSvgRenderer::load
+    // that returns bool), so a failed load is detected through the
+    // widget's renderer: isValid() is false when no valid SVG was
+    // loaded. (Bug 419 compile fix, 2026-12-04.)
+    Viewer->load(SvgBytes);
+    if (!Viewer->renderer()->isValid()) {
+        QMessageBox::warning(
+            Parent, QObject::tr("View SVG"),
+            QObject::tr("The SVG version could not be rendered."));
+        return;
+    }
+    QScrollArea* Scroll = new QScrollArea(&Dialog);
+    Scroll->setWidget(Viewer);
+    Scroll->setWidgetResizable(false);
+    QDialogButtonBox* Buttons =
+        new QDialogButtonBox(QDialogButtonBox::Close, &Dialog);
+    QObject::connect(Buttons, &QDialogButtonBox::rejected, &Dialog,
+                     &QDialog::reject);
+    QVBoxLayout* Layout = new QVBoxLayout(&Dialog);
+    Layout->addWidget(Scroll);
+    Layout->addWidget(Buttons);
+    // Fit the SVG, capped so a large drawing does not cover the
+    // screen; the scroll area scrolls what does not fit.
+    QSize Natural = Viewer->sizeHint();
+    int Width = qBound(200, Natural.width() + 40, 900);
+    int Height = qBound(150, Natural.height() + 90, 700);
+    Dialog.resize(Width, Height);
+    Dialog.exec();
+}
+
+void TextEditor::ViewSvgForFigure(int FirstBlockPos)
+{
+    QTextDocument* Document = _TextEdit->document();
+    QTextBlock Block = Document->findBlock(FirstBlockPos);
+    if (!IsFigureBlock(Block)) {
+        return;
+    }
+    xmlNodePtr FigureNode = nullptr;
+    int Visible = 0;
+    if (!FigurePayloadOf(Block, FigureNode, Visible)) {
+        return;
+    }
+    QVector<xmlNodePtr> Versions = FigureVersionNodes(FigureNode);
+    if (Visible < 0 || Visible >= Versions.size() ||
+        !ArtworkNodeIsSvg(Versions[Visible])) {
+        xmlFreeNode(FigureNode);
+        return;
+    }
+    // The SVG element is the version's element child.
+    xmlNodePtr SvgElement = nullptr;
+    for (xmlNodePtr Child = Versions[Visible]->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type == XML_ELEMENT_NODE) {
+            SvgElement = Child;
+            break;
+        }
+    }
+    if (SvgElement == nullptr ||
+        !DocDocument::NodeNameEquals(SvgElement, "svg")) {
+        xmlFreeNode(FigureNode);
+        QMessageBox::warning(
+            this, tr("View SVG"),
+            tr("The SVG version could not be rendered."));
+        return;
+    }
+    QString SvgXml = SerializeNode(SvgElement);
+    xmlFreeNode(FigureNode);
+    if (SvgXml.isEmpty()) {
+        return;
+    }
+    QByteArray SvgBytes = SvgXml.toUtf8();
+    ShowSvgViewer(this, SvgBytes);
+}
+
+/**
+ * @brief Shows a figure's SVG version in a view-only pop-up
+ *        (Bug 419 v4).
+ *
+ * The inline "[View SVG]" control in the text pane calls
+ * this: it shows the figure's SVG version even when the
+ * ASCII version is showing, so the reader need not switch
+ * versions first. The visible version is used when it is
+ * SVG, else the first SVG version. The dialog is the shared
+ * SVG viewer (ShowSvgViewer). Nothing happens when the
+ * figure has no SVG version: the marker only appears when
+ * there is one.
+ * @param FirstBlockPos The figure's first block, in the editor.
+ */
+void TextEditor::ViewSvgVersionForFigure(int FirstBlockPos)
+{
+    QTextDocument* Document = _TextEdit->document();
+    QTextBlock Block = Document->findBlock(FirstBlockPos);
+    if (!IsFigureBlock(Block)) {
+        return;
+    }
+    xmlNodePtr FigureNode = nullptr;
+    int Visible = 0;
+    if (!FigurePayloadOf(Block, FigureNode, Visible)) {
+        return;
+    }
+    QVector<xmlNodePtr> Versions = FigureVersionNodes(FigureNode);
+    int SvgIndex = -1;
+    if (Visible >= 0 && Visible < Versions.size() &&
+        ArtworkNodeIsSvg(Versions[Visible])) {
+        SvgIndex = Visible;
+    } else {
+        for (int i = 0; i < Versions.size(); ++i) {
+            if (ArtworkNodeIsSvg(Versions[i])) {
+                SvgIndex = i;
+                break;
+            }
+        }
+    }
+    if (SvgIndex < 0) {
+        xmlFreeNode(FigureNode);
+        return;
+    }
+    // The SVG element is the version's element child.
+    xmlNodePtr SvgElement = nullptr;
+    for (xmlNodePtr Child = Versions[SvgIndex]->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type == XML_ELEMENT_NODE) {
+            SvgElement = Child;
+            break;
+        }
+    }
+    if (SvgElement == nullptr ||
+        !DocDocument::NodeNameEquals(SvgElement, "svg")) {
+        xmlFreeNode(FigureNode);
+        QMessageBox::warning(
+            this, tr("View SVG"),
+            tr("The SVG version could not be rendered."));
+        return;
+    }
+    QString SvgXml = SerializeNode(SvgElement);
+    xmlFreeNode(FigureNode);
+    if (SvgXml.isEmpty()) {
+        return;
+    }
+    ShowSvgViewer(this, SvgXml.toUtf8());
+}
+
 void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
 {
     QTextCursor Clicked = _TextEdit->cursorForPosition(Pos);
@@ -18992,10 +21647,24 @@ void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
     xmlNodePtr FigureNode = nullptr;
     int Visible = 0;
     bool HasArtset = false;
+    // Bug 419: whether the version showing is SVG, and whether
+    // the figure has an SVG version at all. These grey out the
+    // Generate and View actions below.
+    bool VisibleIsSvg = false;
+    bool HasSvgVersion = false;
     if (FigurePayloadOf(First, FigureNode, Visible)) {
         HasArtset =
             DocDocument::NodeNameEquals(FigureNode, "artset") ||
             DocDocument::ChildElement(FigureNode, "artset") != nullptr;
+        QVector<xmlNodePtr> Versions = FigureVersionNodes(FigureNode);
+        for (int i = 0; i < Versions.size(); ++i) {
+            if (ArtworkNodeIsSvg(Versions[i])) {
+                HasSvgVersion = true;
+                if (i == Visible) {
+                    VisibleIsSvg = true;
+                }
+            }
+        }
         xmlFreeNode(FigureNode);
     }
     QMenu* Options = Menu->addMenu(tr("Figure options"));
@@ -19405,6 +22074,34 @@ void TextEditor::AddFigureOptionsActions(QMenu* Menu, const QPoint& Pos)
                                    QStringLiteral("xml:lang"), Value);
             });
     }
+    // Bug 419: the SVG actions, after the attribute groups.
+    // "Generate SVG" runs aasvg on the ASCII-art version showing
+    // and adds the SVG as a version; "View SVG" renders the SVG
+    // version showing. Each is greyed out when it has nothing to
+    // work on, with the reason in its tooltip.
+    Options->addSeparator();
+    QAction* GenerateSvgAction = Options->addAction(tr("Generate SVG..."));
+    GenerateSvgAction->setEnabled(!VisibleIsSvg);
+    if (VisibleIsSvg) {
+        GenerateSvgAction->setToolTip(
+            tr("The SVG version is showing. Switch to an ASCII-art version to generate its SVG."));
+    }
+    connect(GenerateSvgAction, &QAction::triggered, this,
+            [this, FirstBlockPos]() {
+                GenerateSvgForFigure(FirstBlockPos);
+            });
+    QAction* ViewSvgAction = Options->addAction(tr("View SVG..."));
+    ViewSvgAction->setEnabled(VisibleIsSvg);
+    if (!VisibleIsSvg) {
+        ViewSvgAction->setToolTip(
+            HasSvgVersion
+                ? tr("Switch to the SVG version to view it.")
+                : tr("This figure has no SVG version yet. Generate one from an ASCII-art version."));
+    }
+    connect(ViewSvgAction, &QAction::triggered, this,
+            [this, FirstBlockPos]() {
+                ViewSvgForFigure(FirstBlockPos);
+            });
 }
 
 void TextEditor::RemoveFigure()
@@ -20468,6 +23165,102 @@ void TextEditor::StopFigure()
     UpdateBlockButtons();
 }
 
+void TextEditor::ExitBlock()
+{
+    QTextDocument* Document = _TextEdit->document();
+    QTextCursor Cursor = _TextEdit->textCursor();
+    if (Cursor.hasSelection()) {
+        // A selection exits from its end: the caret's block is
+        // the one the end sits in.
+        Cursor.setPosition(Cursor.selectionEnd());
+    }
+    QTextBlock Block = Cursor.block();
+    QTextTable* Frame = TableOfBlock(Document, Block);
+    if (Frame == nullptr && IsTableCaptionBlock(Block)) {
+        // The cursor sits in the caption, before the frame:
+        // the frame follows it (RemoveTable's pattern).
+        QTextBlock Next = Block.next();
+        if (Next.isValid()) {
+            Frame = TableOfBlock(Document, Next);
+        }
+    }
+    QTextBlock Last;
+    if (Frame == nullptr) {
+        Last = LastBlockOfRun(Block);
+    }
+    if (Frame == nullptr && !Last.isValid()) {
+        // Plain text: nothing to exit from. The menu item is
+        // disabled there, and the button never calls this
+        // there, so this is defensive only.
+        return;
+    }
+    Cursor.beginEditBlock();
+    if (Frame != nullptr) {
+        // A table: the exit paragraph goes after the frame.
+        // The last block of the frame is its last cell's last
+        // block; the block after it is the one after the table.
+        QTextBlock LastCell = Document->findBlock(Frame->lastPosition());
+        QTextBlock Next = LastCell.next();
+        if (Next.isValid() && IsPlainParagraphBlock(Next)) {
+            // A plain paragraph already follows the table:
+            // the cursor goes to its end, and nothing is
+            // created.
+            Cursor.setPosition(Next.position());
+            Cursor.movePosition(QTextCursor::EndOfBlock);
+        } else if (Next.isValid()) {
+            // A block of another kind follows the table, so a
+            // plain paragraph is made between the frame and it.
+            // Splitting that block at its start leaves the
+            // empty head block with its format and the text in
+            // a new block carrying a copy of it, so only the
+            // head block is cleaned to plain: cleaning the
+            // cursor's block would strip the following block's
+            // kind, and leave the empty head block claimed.
+            // (Bug 603 probe: bug603-table-exit-probe.py.)
+            QTextCursor After(Document);
+            After.setPosition(Frame->lastPosition() + 1);
+            After.insertBlock();
+            QTextCursor Head(Document);
+            Head.setPosition(Frame->lastPosition() + 1);
+            MakeBlockPlain(Head);
+            Cursor.setPosition(Head.position());
+        } else {
+            // No block follows the frame: one is appended
+            // after it. Qt always keeps a block after a
+            // trailing table, so this is defensive only.
+            QTextCursor After(Document);
+            After.setPosition(Frame->lastPosition() + 1);
+            InsertParagraphBreak(After);
+            Cursor.setPosition(After.position());
+        }
+    } else {
+        // A text block: land in the plain paragraph after the
+        // run, making one when there is none.
+        QTextBlock Next = Last.next();
+        if (Next.isValid() && IsPlainParagraphBlock(Next)) {
+            // A plain paragraph already follows the run: the
+            // cursor goes to its end, and nothing is created.
+            Cursor.setPosition(Next.position());
+            Cursor.movePosition(QTextCursor::EndOfBlock);
+        } else {
+            Cursor.setPosition(Last.position());
+            Cursor.movePosition(QTextCursor::EndOfBlock);
+            InsertPlainParagraphAfter(Cursor);
+            // InsertPlainParagraphAfter detaches the new block
+            // from any list and clears the list, sourcecode,
+            // figure, and table claims, but a container block
+            // split off here keeps its container claim, and
+            // any block keeps its <t> attributes: both are
+            // cleared so the new paragraph is genuinely plain.
+            MakeBlockPlain(Cursor);
+        }
+    }
+    _TextEdit->setTextCursor(Cursor);
+    Cursor.endEditBlock();
+    UpdateBlockButtons();
+    _TextEdit->setFocus();
+}
+
 void TextEditor::OnVersionPickerChanged(int Index)
 {
     if (Index < 0) {
@@ -20601,30 +23394,6 @@ void TextEditor::WrapSelection(const QString& Name)
     }
 }
 
-void TextEditor::ToggleTag(const QString& Name, bool Active)
-{
-    QTextCursor Cursor = _TextEdit->textCursor();
-    DocTagStack Stack = StackOf(Cursor.charFormat());
-    DocTagStack Changed;
-    if (Active) {
-        Changed = StackWithoutLast(Stack, Name);
-    } else {
-        DocTagEntry Entry;
-        if (!PromptForTag(Name, Entry)) {
-            return;
-        }
-        Changed = StackWithTag(Stack, Entry);
-    }
-    QTextCharFormat Format;
-    Format.setProperty(DocStackProperty, StackToVariant(Changed));
-    ApplyStackVisuals(Format, Changed);
-    if (IsHeaderCellBlock(Cursor.block())) {
-        // Header cells show bold whatever their stacks say.
-        Format.setFontWeight(QFont::Bold);
-    }
-    _TextEdit->setCurrentCharFormat(Format);
-}
-
 void TextEditor::RemoveTag(const QString& Name)
 {
     QTextCursor Cursor = _TextEdit->textCursor();
@@ -20735,9 +23504,13 @@ void TextEditor::ChangeStacks(int Start, int End, const QString& Name,
             }
             if (Fragment.charFormat()
                     .property(DocOptionMarkerProperty)
+                    .isValid() ||
+                Fragment.charFormat()
+                    .property(DocSvgViewMarkerProperty)
                     .isValid()) {
                 // An option marker is display only: no tag is
                 // ever applied to it, and its format stays.
+                // The SVG view marker is display only too.
                 continue;
             }
             DocTagStack Stack = StackOf(Fragment.charFormat());

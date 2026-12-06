@@ -14,25 +14,31 @@
 #include "LegendDialog.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDate>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFont>
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -52,6 +58,7 @@
 #include <QScrollArea>
 #include <QSet>
 #include <QSettings>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -61,10 +68,13 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTextCursor>
+#include <QTextEdit>
 #include <QTextStream>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
+#include <QVector>
 #include <QVBoxLayout>
 
 // Bug 532: telling Windows the font list changed needs the
@@ -1144,6 +1154,71 @@ static bool MoveReferenceIntoList(xmlNodePtr Item, xmlNodePtr Group)
 }
 
 /**
+ * @brief Adds an xi:include for a bibliography address to a reference list (Bug 428).
+ *
+ * The one include-creation shape, shared by the Bibliography
+ * dialog Insert, the "New reference from selection" finish, and
+ * the external lookup finish, so the three can never drift
+ * apart: ensure the XInclude namespace on <rfc>, add the
+ * <xi:include> child, and set its href. The writer declares
+ * xmlns:xi on save whenever an include exists (DocModel).
+ * @param Rfc The <rfc> node, borrowed.
+ * @param Group The reference list the include goes in, borrowed.
+ * @param Href The bibliography address.
+ * @return The include node, or nullptr when it could not be added.
+ */
+static xmlNodePtr AddReferenceInclude(xmlNodePtr Rfc, xmlNodePtr Group,
+                                      const QString& Href)
+{
+    if (Rfc == nullptr || Group == nullptr || Href.isEmpty()) {
+        return nullptr;
+    }
+    xmlNsPtr XiNs = DocDocument::EnsureXIncludeNamespace(Rfc);
+    if (XiNs == nullptr) {
+        return nullptr;
+    }
+    xmlNodePtr Include =
+        xmlNewChild(Group, XiNs, XmlChars("include"), nullptr);
+    DocDocument::SetNodeAttribute(Include, "href", Href);
+    return Include;
+}
+
+/**
+ * @brief Adds a placeholder reference entry to a list (Bug 428).
+ *
+ * The anchor, with the title and author prefilled to say what
+ * still needs providing. The author completes it in the entry
+ * form. The entry is valid as it stands; only the placeholder
+ * text says it is not done. The author carries only the
+ * fullname: no initials or surname are invented for a
+ * placeholder, since the form writes each author field on its
+ * own and derived values would linger after the real name is
+ * typed in.
+ * @param Group The reference list the entry goes in, borrowed.
+ * @param Wanted The reference anchor.
+ */
+static void AddPlaceholderReferenceEntry(xmlNodePtr Group,
+                                         const QString& Wanted)
+{
+    if (Group == nullptr) {
+        return;
+    }
+    xmlNodePtr Entry = xmlNewNode(nullptr, XmlChars("reference"));
+    DocDocument::SetNodeAttribute(Entry, "anchor", Wanted);
+    xmlNodePtr Front = ReferenceFrontNode(Entry, true);
+    if (Front != nullptr) {
+        SetLeadingChildText(Front, "title",
+                            QStringLiteral("Please Supply Title"));
+        xmlNodePtr Author = xmlNewNode(nullptr, XmlChars("author"));
+        DocDocument::SetNodeAttribute(
+            Author, "fullname",
+            QStringLiteral("Please supply Author"));
+        xmlAddChild(Front, Author);
+    }
+    AppendReferenceEntry(Group, Entry);
+}
+
+/**
  * @brief Creates the main window: menus, outline, details, and buttons.
  */
 MainWindow::MainWindow(QWidget* Parent)
@@ -1168,8 +1243,19 @@ MainWindow::MainWindow(QWidget* Parent)
     , _ReferenceIncludeIndex(-1)
     , _SectionPath()
     , _RunFailed(false)
+    , _RunQueue()
+    , _RunCurrentFormat()
+    , _RunAnyFailed(false)
     , _FileMenu(nullptr)
     , _SaveAction(nullptr)
+    , _MarkPublishedAction(nullptr)
+    , _GenerateSvgAction(nullptr)
+    , _BottomSaveButton(nullptr)
+    , _RunXml2rfcButton(nullptr)
+    , _PublishedReadOnly(false)
+    , _DocumentLoaded(false)
+    , _Xml2rfcVersion()
+    , _Xml2rfcVersionKnown(false)
     , _RecentActions()
     , _Outline(nullptr)
     , _Details(nullptr)
@@ -1219,13 +1305,25 @@ MainWindow::MainWindow(QWidget* Parent)
     , _SectionBodyEdit(nullptr)
     , _SectionPreservedLabel(nullptr)
     , _SectionRequiredLabel(nullptr)
+    , _FindBar(nullptr)
+    , _FindEdit(nullptr)
+    , _FindEntireCheck(nullptr)
+    , _FindPreviousButton(nullptr)
+    , _FindNextButton(nullptr)
+    , _FindStatusLabel(nullptr)
     , _ReferenceGroupNameEdit(nullptr)
     , _AddReferenceEntryButton(nullptr)
     , _AddReferenceGroupButton(nullptr)
     , _AddNestedListButton(nullptr)
+    , _MoveGroupUpButton(nullptr)
+    , _MoveGroupDownButton(nullptr)
+    , _ReferenceGroupPositionLabel(nullptr)
     , _ReferenceGroupPreservedLabel(nullptr)
     , _ReferenceIncludeLabel(nullptr)
+    , _ReferenceIncludeExplanationLabel(nullptr)
     , _RemoveReferenceIncludeButton(nullptr)
+    , _MoveReferenceIncludeUpButton(nullptr)
+    , _MoveReferenceIncludeDownButton(nullptr)
     , _ReferenceIncludeNormativeRadio(nullptr)
     , _ReferenceIncludeInformativeRadio(nullptr)
     , _DisplayReferenceTable(nullptr)
@@ -1253,6 +1351,9 @@ MainWindow::MainWindow(QWidget* Parent)
     , _ReferenceAuthorRadio(nullptr)
     , _ReferenceEditorRadio(nullptr)
     , _RemoveReferenceAuthorButton(nullptr)
+    , _MoveEntryUpButton(nullptr)
+    , _MoveEntryDownButton(nullptr)
+    , _ReferenceEntryPositionLabel(nullptr)
     , _ReferenceEntryPreservedLabel(nullptr)
     , _ReferenceGroupAnchorEdit(nullptr)
     , _ReferenceGroupTargetEdit(nullptr)
@@ -1371,6 +1472,10 @@ MainWindow::MainWindow(QWidget* Parent)
     _SaveAction = _FileMenu->addAction(tr("Save"));
     _SaveAction->setShortcut(QKeySequence::Save);
     _SaveAction->setStatusTip(tr("Save the draft as XML."));
+    // Bug 436: Save follows the modified flag (see
+    // SetModified), so it starts disabled: there is nothing to
+    // save until a document is loaded and changed.
+    _SaveAction->setEnabled(false);
     connect(_SaveAction, &QAction::triggered, this, &MainWindow::OnSave);
 
     QAction* SaveAsAction = _FileMenu->addAction(tr("Save As..."));
@@ -1379,6 +1484,27 @@ MainWindow::MainWindow(QWidget* Parent)
     connect(SaveAsAction, &QAction::triggered, this, &MainWindow::OnSaveAs);
 
     _FileMenu->addSeparator();
+
+    _GenerateSvgAction =
+        _FileMenu->addAction(tr("Generate SVG for All Figures..."));
+    _GenerateSvgAction->setStatusTip(
+        tr("Generate an SVG version for every figure holding ASCII art."));
+    connect(_GenerateSvgAction, &QAction::triggered,
+            this, &MainWindow::OnGenerateSvgForAllFigures);
+
+    // Bug 436: Mark as Published sits in this document-processing
+    // group, alphabetical among its siblings: Generate SVG for
+    // All Figures..., Mark as Published..., Run xml2rfc,
+    // Validate (G < M < R < V). It is enabled only while a
+    // document is loaded and carries no published marker yet;
+    // ApplyPublishedReadOnly owns that state.
+    _MarkPublishedAction =
+        _FileMenu->addAction(tr("Mark as Published..."));
+    _MarkPublishedAction->setStatusTip(
+        tr("Mark the draft as published and lock it read-only."));
+    _MarkPublishedAction->setEnabled(false);
+    connect(_MarkPublishedAction, &QAction::triggered,
+            this, &MainWindow::OnMarkAsPublished);
 
     QAction* RunAction = _FileMenu->addAction(tr("Run xml2rfc"));
     RunAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+R")));
@@ -1395,15 +1521,26 @@ MainWindow::MainWindow(QWidget* Parent)
     ExitAction->setStatusTip(tr("Close the editor."));
     connect(ExitAction, &QAction::triggered, this, &QWidget::close);
 
-    QMenu* SettingsMenu = menuBar()->addMenu(tr("&Settings"));
+    // The Edit menu holds Find only, for now (Bug 592):
+    // Undo, Redo, Cut, Copy, and Paste live in the text
+    // editor's context menu already, so they are not repeated
+    // here. Find opens the Find bar on the section page.
+    QMenu* EditMenu = menuBar()->addMenu(tr("&Edit"));
 
-    QAction* PathAction = SettingsMenu->addAction(tr("Set xml2rfc Path..."));
-    PathAction->setStatusTip(tr("Set the xml2rfc program path."));
-    connect(PathAction, &QAction::triggered, this, &MainWindow::OnSetXml2rfcPath);
+    QAction* FindAction = EditMenu->addAction(tr("Find..."));
+    FindAction->setShortcut(QKeySequence::Find);
+    FindAction->setStatusTip(tr("Find text in the document."));
+    connect(FindAction, &QAction::triggered, this, &MainWindow::OnFind);
+
+    QMenu* SettingsMenu = menuBar()->addMenu(tr("&Settings"));
 
     QAction* BibliographyAction = SettingsMenu->addAction(tr("Bibliography..."));
     BibliographyAction->setStatusTip(tr("Manage the cached bibliography entries."));
     connect(BibliographyAction, &QAction::triggered, this, &MainWindow::OnBibliography);
+
+    QAction* PreferencesAction = SettingsMenu->addAction(tr("Preferences..."));
+    PreferencesAction->setStatusTip(tr("Change the application settings."));
+    connect(PreferencesAction, &QAction::triggered, this, &MainWindow::OnPreferences);
 
     QMenu* ViewPublishedMenu = menuBar()->addMenu(tr("&View Published"));
 
@@ -1683,6 +1820,18 @@ MainWindow::MainWindow(QWidget* Parent)
     _AbstractEdit->SetSpellChecker(_SpellChecker.get());
     _AbstractEdit->SetDocument(&_Document);
     _AbstractEdit->SetBibCache(&_BibCache);
+    // Bug 449: the XML tab's Edit XML box validates through the
+    // owner and reloads the whole document through the owner.
+    _AbstractEdit->SetXmlValidateText(
+        [this](const QString& Text, bool WholeDocument) {
+            return ValidateEditedXmlText(Text, WholeDocument);
+        });
+    _AbstractEdit->SetXmlApplyFullDocument(
+        [this](const QString& Text, QString& Error) {
+            return ApplyFullDocumentXml(Text, Error);
+        });
+    connect(_AbstractEdit, &TextEditor::EditXmlRequested,
+            this, &MainWindow::OnEditXmlRequested);
     connect(_AbstractEdit, &TextEditor::TextChanged, this, &MainWindow::OnAbstractEdited);
     connect(_AbstractEdit, &TextEditor::LinkActivated, this, &MainWindow::OnLinkActivated);
     connect(_AbstractEdit, &TextEditor::MakeReferenceRequested, this,
@@ -1770,6 +1919,8 @@ MainWindow::MainWindow(QWidget* Parent)
                                                    NewAnchor, SetAnchor);
                 }
             });
+    connect(_AbstractEdit, &TextEditor::StatusMessageRequested, this,
+            &MainWindow::OnStatusMessageRequested);
     _AbstractPreservedLabel = new QLabel(AbstractPageWidget);
     _AbstractPreservedLabel->setWordWrap(true);
     _AbstractPreservedLabel->setTextInteractionFlags(
@@ -1878,6 +2029,18 @@ MainWindow::MainWindow(QWidget* Parent)
     _SectionBodyEdit->SetSpellChecker(_SpellChecker.get());
     _SectionBodyEdit->SetDocument(&_Document);
     _SectionBodyEdit->SetBibCache(&_BibCache);
+    // Bug 449: the XML tab's Edit XML box validates through the
+    // owner and reloads the whole document through the owner.
+    _SectionBodyEdit->SetXmlValidateText(
+        [this](const QString& Text, bool WholeDocument) {
+            return ValidateEditedXmlText(Text, WholeDocument);
+        });
+    _SectionBodyEdit->SetXmlApplyFullDocument(
+        [this](const QString& Text, QString& Error) {
+            return ApplyFullDocumentXml(Text, Error);
+        });
+    connect(_SectionBodyEdit, &TextEditor::EditXmlRequested,
+            this, &MainWindow::OnEditXmlRequested);
     connect(_SectionBodyEdit, &TextEditor::TextChanged, this, &MainWindow::OnSectionBodyEdited);
     connect(_SectionBodyEdit, &TextEditor::LinkActivated, this, &MainWindow::OnLinkActivated);
     connect(_SectionBodyEdit, &TextEditor::MakeReferenceRequested, this,
@@ -1967,6 +2130,8 @@ MainWindow::MainWindow(QWidget* Parent)
                                                    NewAnchor, SetAnchor);
                 }
             });
+    connect(_SectionBodyEdit, &TextEditor::StatusMessageRequested, this,
+            &MainWindow::OnStatusMessageRequested);
     // Bug 520: pasted <section> nodes in the section body's XML
     // tab become subsections of the current section.
     _SectionBodyEdit->SetAllowSubsections(true);
@@ -2000,6 +2165,51 @@ MainWindow::MainWindow(QWidget* Parent)
     SectionLayout->addWidget(_SectionRequiredLabel);
     SectionLayout->addWidget(new QLabel(tr("Body:"), SectionPageWidget));
     SectionLayout->addWidget(_SectionBodyEdit);
+    // The Find bar (Bug 592): a search box, an Entire document
+    // checkbox, Previous and Next, and a status label. Hidden
+    // until Ctrl+F or Edit > Find shows it, so a hidden bar
+    // contributes nothing to the page and the window minimum
+    // stays 968 x 985 px. The buttons stay disabled while the
+    // box is empty. Escape closes the bar: the shortcut is
+    // scoped to the bar, so it only fires while the bar or one
+    // of its controls has focus.
+    _FindBar = new QWidget(SectionPageWidget);
+    _FindEdit = new QLineEdit(_FindBar);
+    _FindEdit->setPlaceholderText(tr("Find"));
+    _FindEdit->setToolTip(tr("Text to find in the document."));
+    _FindEntireCheck = new QCheckBox(tr("Entire document"), _FindBar);
+    _FindEntireCheck->setToolTip(
+        tr("Search every section. When unchecked, only the section shown is searched."));
+    _FindPreviousButton = new QPushButton(tr("Previous"), _FindBar);
+    _FindPreviousButton->setToolTip(tr("Find the previous match."));
+    _FindNextButton = new QPushButton(tr("Next"), _FindBar);
+    _FindNextButton->setToolTip(tr("Find the next match."));
+    _FindStatusLabel = new QLabel(_FindBar);
+    QHBoxLayout* FindLayout = new QHBoxLayout(_FindBar);
+    FindLayout->setContentsMargins(0, 0, 0, 0);
+    FindLayout->addWidget(_FindEdit, 1);
+    FindLayout->addWidget(_FindEntireCheck);
+    FindLayout->addWidget(_FindPreviousButton);
+    FindLayout->addWidget(_FindNextButton);
+    FindLayout->addWidget(_FindStatusLabel);
+    FindLayout->addStretch(1);
+    connect(_FindPreviousButton, &QPushButton::clicked,
+            this, &MainWindow::OnFindPrevious);
+    connect(_FindNextButton, &QPushButton::clicked,
+            this, &MainWindow::OnFindNext);
+    connect(_FindEdit, &QLineEdit::returnPressed,
+            this, &MainWindow::OnFindReturnPressed);
+    connect(_FindEdit, &QLineEdit::textChanged,
+            this, &MainWindow::OnFindTextChanged);
+    connect(_FindEntireCheck, &QCheckBox::toggled,
+            this, &MainWindow::OnFindEntireToggled);
+    QShortcut* FindCloseShortcut =
+        new QShortcut(QKeySequence(Qt::Key_Escape), _FindBar);
+    FindCloseShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(FindCloseShortcut, &QShortcut::activated,
+            this, &MainWindow::OnFindClose);
+    _FindBar->hide();
+    SectionLayout->addWidget(_FindBar);
     SectionLayout->addWidget(_SectionPreservedLabel);
     _Details->addWidget(SectionPageWidget);
 
@@ -2047,45 +2257,113 @@ MainWindow::MainWindow(QWidget* Parent)
     QPushButton* RemoveGroupButton = new QPushButton(tr("Remove List"), ReferenceGroupPageWidget);
     RemoveGroupButton->setToolTip(tr("Remove this list and its entries."));
     connect(RemoveGroupButton, &QPushButton::clicked, this, &MainWindow::OnRemoveReferenceGroup);
-    QPushButton* MoveGroupUpButton = new QPushButton(tr("Up"), ReferenceGroupPageWidget);
-    MoveGroupUpButton->setToolTip(tr("Move this list up."));
-    connect(MoveGroupUpButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceGroupUp);
-    QPushButton* MoveGroupDownButton = new QPushButton(tr("Down"), ReferenceGroupPageWidget);
-    MoveGroupDownButton->setToolTip(tr("Move this list down."));
-    connect(MoveGroupDownButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceGroupDown);
+    // The section buttons move this whole list among its sibling
+    // lists, so they are named for what they move: the section,
+    // not a reference (Bug 617). They are members so the form
+    // fill can grey them out at the first or last sibling.
+    _MoveGroupUpButton = new QPushButton(tr("Move Section Up"), ReferenceGroupPageWidget);
+    _MoveGroupUpButton->setToolTip(tr("Move this References section up."));
+    connect(_MoveGroupUpButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceGroupUp);
+    _MoveGroupDownButton = new QPushButton(tr("Move Section Down"), ReferenceGroupPageWidget);
+    _MoveGroupDownButton->setToolTip(tr("Move this References section down."));
+    connect(_MoveGroupDownButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceGroupDown);
+    // The section position label (Bug 617): the visible feedback
+    // for a section move. It sits at the start of the section
+    // buttons row and reads "Section N of M", where M is the
+    // number of sibling lists the move considers. It updates in
+    // the form fill after every move, so a click that moves the
+    // section changes the number on this page.
+    _ReferenceGroupPositionLabel = new QLabel(ReferenceGroupPageWidget);
+    _ReferenceGroupPositionLabel->hide();
     _ReferenceGroupPreservedLabel = new QLabel(ReferenceGroupPageWidget);
     _ReferenceGroupPreservedLabel->setWordWrap(true);
     _ReferenceIncludeLabel = new QLabel(ReferenceGroupPageWidget);
     _ReferenceIncludeLabel->setWordWrap(true);
+    _ReferenceIncludeExplanationLabel =
+        new QLabel(ReferenceGroupPageWidget);
+    _ReferenceIncludeExplanationLabel->setWordWrap(true);
+    _ReferenceIncludeExplanationLabel->setText(
+        tr("This reference is included from an external file, so it "
+           "has no entry details page here. Its details live in the "
+           "included file."));
+    _ReferenceIncludeExplanationLabel->hide();
     _RemoveReferenceIncludeButton = new QPushButton(tr("Remove Included Reference"), ReferenceGroupPageWidget);
     _RemoveReferenceIncludeButton->setToolTip(tr("Remove the selected included reference from this list."));
     connect(_RemoveReferenceIncludeButton, &QPushButton::clicked, this, &MainWindow::OnRemoveReferenceInclude);
-    // The section radios move the picked included reference into
-    // the Normative or Informative nested list, creating it when
-    // it is not there yet. They live in their own widget so they
-    // do not join any other radio pair on this page.
+    _MoveReferenceIncludeUpButton = new QPushButton(tr("Move Up"), ReferenceGroupPageWidget);
+    _MoveReferenceIncludeUpButton->setToolTip(tr("Move the selected included reference up within this list."));
+    connect(_MoveReferenceIncludeUpButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceIncludeUp);
+    _MoveReferenceIncludeDownButton = new QPushButton(tr("Move Down"), ReferenceGroupPageWidget);
+    _MoveReferenceIncludeDownButton->setToolTip(tr("Move the selected included reference down within this list."));
+    connect(_MoveReferenceIncludeDownButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceIncludeDown);
+    /**
+     * @brief The included-reference group (Bug 617).
+     *
+     * Everything that acts on the one included reference the
+     * author picked in the outline sits together in the
+     * "Included reference:" form row, so the layout says what
+     * each button does without asking. The first row names the
+     * reference, with its position among all the list's
+     * references ("Name (N of M)", Bug 617), and its Move Up
+     * buttons (Bug 610). The second row holds Remove Included
+     * Reference and the Normative and Informative radios, which
+     * remove the reference or move it into the matching nested
+     * list, creating it when it is not there yet.
+     * @note One row for everything does not fit: label +
+     * Remove + Move Up + Move Down measures 583 px wide, past
+     * the 526 px that drives the 968 px window minimum, so the
+     * group is split across two adjacent rows in the same field
+     * widget. The radios keep their row shared with Remove so
+     * they do not join any other radio pair on this page.
+     * @note A third row, shown only when an include is selected,
+     * states that the reference is included from an external
+     * file and has no entry details page here (Bug 617): a
+     * direct entry shows its details page, an included
+     * reference shows this list page, and the label says why.
+     */
     _ReferenceIncludeNormativeRadio = new QRadioButton(tr("Normative"), ReferenceGroupPageWidget);
     _ReferenceIncludeNormativeRadio->setToolTip(tr("Move the selected included reference to the Normative References list."));
     _ReferenceIncludeInformativeRadio = new QRadioButton(tr("Informative"), ReferenceGroupPageWidget);
     _ReferenceIncludeInformativeRadio->setToolTip(tr("Move the selected included reference to the Informative References list."));
     connect(_ReferenceIncludeNormativeRadio, &QRadioButton::toggled, this, &MainWindow::OnReferenceIncludeSectionChanged);
     connect(_ReferenceIncludeInformativeRadio, &QRadioButton::toggled, this, &MainWindow::OnReferenceIncludeSectionChanged);
-    QWidget* ReferenceIncludeSectionWidget = new QWidget(ReferenceGroupPageWidget);
-    QHBoxLayout* ReferenceIncludeSectionLayout = new QHBoxLayout(ReferenceIncludeSectionWidget);
-    ReferenceIncludeSectionLayout->setContentsMargins(0, 0, 0, 0);
-    ReferenceIncludeSectionLayout->addWidget(_ReferenceIncludeNormativeRadio);
-    ReferenceIncludeSectionLayout->addWidget(_ReferenceIncludeInformativeRadio);
-    ReferenceIncludeSectionLayout->addStretch(1);
-    // Bug 595 (width): the seven buttons on one row needed 792 px,
+    QWidget* ReferenceIncludeWidget = new QWidget(ReferenceGroupPageWidget);
+    QVBoxLayout* ReferenceIncludeLayout = new QVBoxLayout(ReferenceIncludeWidget);
+    ReferenceIncludeLayout->setContentsMargins(0, 0, 0, 0);
+    QHBoxLayout* ReferenceIncludeRow = new QHBoxLayout();
+    ReferenceIncludeRow->setContentsMargins(0, 0, 0, 0);
+    ReferenceIncludeRow->addWidget(_ReferenceIncludeLabel);
+    ReferenceIncludeRow->addWidget(_MoveReferenceIncludeUpButton);
+    ReferenceIncludeRow->addWidget(_MoveReferenceIncludeDownButton);
+    ReferenceIncludeRow->addStretch(1);
+    QHBoxLayout* ReferenceIncludeActionRow = new QHBoxLayout();
+    ReferenceIncludeActionRow->setContentsMargins(0, 0, 0, 0);
+    ReferenceIncludeActionRow->addWidget(_RemoveReferenceIncludeButton);
+    ReferenceIncludeActionRow->addWidget(_ReferenceIncludeNormativeRadio);
+    ReferenceIncludeActionRow->addWidget(_ReferenceIncludeInformativeRadio);
+    ReferenceIncludeActionRow->addStretch(1);
+    ReferenceIncludeLayout->addLayout(ReferenceIncludeRow);
+    ReferenceIncludeLayout->addLayout(ReferenceIncludeActionRow);
+    ReferenceIncludeLayout->addWidget(_ReferenceIncludeExplanationLabel);
+    // Bug 595 (width): the buttons on one row needed 792 px,
     // which forced the whole window to 1234 px wide, because a
     // QStackedWidget minimum is the widest of its pages. Split
-    // them into two rows, 4 + 3, in the same form row: the widest
-    // row is then about 442 px and the window minimum falls to
-    // about 968 px, the same as wrapping this page in a scroll
-    // area, while the whole page stays visible with no scrolling.
-    // Row 1: Add Entry / Add Nested List / Add Reference Group /
-    // Remove List. Row 2: Remove Included Reference / Up / Down.
-    // All seven buttons keep their labels, order, and connections.
+    // into two rows in the same form row, the widest row is
+    // then about 442 px and the window minimum falls to about
+    // 968 px, the same as wrapping this page in a scroll area,
+    // while the whole page stays visible with no scrolling.
+    /**
+     * @brief The list-level buttons (Bug 617).
+     * @note This group holds ONLY buttons that act on this list
+     * itself. Row 1: Add Entry / Add Nested List / Add Reference
+     * Group / Remove List. Row 2: the section position label
+     * ("Section N of M", Bug 617) / Move Section Up / Move
+     * Section Down. Remove Included Reference moved out of
+     * this group into the "Included reference:" row above, with
+     * the reference it acts on. The regrouped page measures
+     * 496 px, still under the 526 px of the Abstract/Section
+     * pages, so the window minimum stays 968 px.
+     */
     QHBoxLayout* GroupButtonsRow1 = new QHBoxLayout();
     GroupButtonsRow1->addWidget(AddEntryButton);
     GroupButtonsRow1->addWidget(AddNestedListButton);
@@ -2093,9 +2371,9 @@ MainWindow::MainWindow(QWidget* Parent)
     GroupButtonsRow1->addWidget(RemoveGroupButton);
     GroupButtonsRow1->addStretch(1);
     QHBoxLayout* GroupButtonsRow2 = new QHBoxLayout();
-    GroupButtonsRow2->addWidget(_RemoveReferenceIncludeButton);
-    GroupButtonsRow2->addWidget(MoveGroupUpButton);
-    GroupButtonsRow2->addWidget(MoveGroupDownButton);
+    GroupButtonsRow2->addWidget(_ReferenceGroupPositionLabel);
+    GroupButtonsRow2->addWidget(_MoveGroupUpButton);
+    GroupButtonsRow2->addWidget(_MoveGroupDownButton);
     GroupButtonsRow2->addStretch(1);
     QVBoxLayout* GroupButtons = new QVBoxLayout();
     GroupButtons->setContentsMargins(0, 0, 0, 0);
@@ -2139,10 +2417,28 @@ MainWindow::MainWindow(QWidget* Parent)
     DisplayReferenceButtons->addStretch(1);
     DisplayReferenceLayout->addLayout(DisplayReferenceButtons);
     QFormLayout* ReferenceGroupLayout = new QFormLayout(ReferenceGroupPageWidget);
-    ReferenceGroupLayout->addRow(tr("Section:"), ReferenceIncludeSectionWidget);
     ReferenceGroupLayout->addRow(tr("List name:"), ReferenceGroupNameWidget);
-    ReferenceGroupLayout->addRow(tr("Included reference:"), _ReferenceIncludeLabel);
+    ReferenceGroupLayout->addRow(tr("Included reference:"), ReferenceIncludeWidget);
     ReferenceGroupLayout->addRow(GroupButtons);
+    /**
+     * @brief A solid bar between the list buttons and the display
+     *        names (Bug 609).
+     *
+     * The buttons above act on the list and its entries, while
+     * the display names below are document-level (Bug 405), so
+     * the bar makes the grouping clear. It is a plain widget
+     * with a fixed 2 px height and an explicit white
+     * background, not a QFrame HLine: the default HLine draws
+     * its line from the style and palette, and on Doug's
+     * Windows build no line was visible at all, so the bar
+     * must not depend on style-dependent line drawing. White
+     * on the dark page background, full form width, 2 px tall.
+     */
+    QWidget* DisplayNamesSeparator = new QWidget(ReferenceGroupPageWidget);
+    DisplayNamesSeparator->setFixedHeight(2);
+    DisplayNamesSeparator->setStyleSheet(
+        QStringLiteral("QWidget { background-color: #FFFFFF; }"));
+    ReferenceGroupLayout->addRow(DisplayNamesSeparator);
     ReferenceGroupLayout->addRow(tr("Display names:"), DisplayReferenceWidget);
     ReferenceGroupLayout->addRow(_ReferenceGroupPreservedLabel);
     _Details->addWidget(ReferenceGroupPageWidget);
@@ -2311,22 +2607,66 @@ MainWindow::MainWindow(QWidget* Parent)
     QPushButton* RemoveEntryButton = new QPushButton(tr("Remove Entry"), ReferenceEntryPageWidget);
     RemoveEntryButton->setToolTip(tr("Remove this reference entry."));
     connect(RemoveEntryButton, &QPushButton::clicked, this, &MainWindow::OnRemoveReferenceEntry);
-    QPushButton* MoveEntryUpButton = new QPushButton(tr("Up"), ReferenceEntryPageWidget);
-    MoveEntryUpButton->setToolTip(tr("Move this entry up."));
-    connect(MoveEntryUpButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceEntryUp);
-    QPushButton* MoveEntryDownButton = new QPushButton(tr("Down"), ReferenceEntryPageWidget);
-    MoveEntryDownButton->setToolTip(tr("Move this entry down."));
-    connect(MoveEntryDownButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceEntryDown);
+    // The entry buttons are members so the form fill can grey
+    // them out at the first or last entry (Bug 617). They are
+    // named for what they move: the entry itself within its
+    // list, not one of its authors.
+    _MoveEntryUpButton = new QPushButton(tr("Move Entry Up"), ReferenceEntryPageWidget);
+    _MoveEntryUpButton->setToolTip(tr("Move this entry up within its list."));
+    connect(_MoveEntryUpButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceEntryUp);
+    _MoveEntryDownButton = new QPushButton(tr("Move Entry Down"), ReferenceEntryPageWidget);
+    _MoveEntryDownButton->setToolTip(tr("Move this entry down within its list."));
+    connect(_MoveEntryDownButton, &QPushButton::clicked, this, &MainWindow::OnMoveReferenceEntryDown);
     _ReferenceEntryPreservedLabel = new QLabel(ReferenceEntryPageWidget);
     _ReferenceEntryPreservedLabel->setWordWrap(true);
     QLabel* EntryRequiredLabel = new QLabel(tr("* Required"), ReferenceEntryPageWidget);
-    QHBoxLayout* EntryButtons = new QHBoxLayout();
-    EntryButtons->addWidget(AddReferenceAuthorButton);
-    EntryButtons->addWidget(_RemoveReferenceAuthorButton);
-    EntryButtons->addWidget(RemoveEntryButton);
-    EntryButtons->addWidget(MoveEntryUpButton);
-    EntryButtons->addWidget(MoveEntryDownButton);
-    EntryButtons->addStretch(1);
+    /**
+     * @brief The entry page's bottom buttons, grouped by what
+     *        they act on (Bug 617).
+     *
+     * The author buttons act on the authors of this entry and
+     * the entry buttons act on the entry itself within its
+     * list, so the two groups sit on separate rows, mirroring
+     * the GroupButtons two-row split (Bug 596): in one row the
+     * move buttons read as if they reordered the authors.
+     * Remove Entry belongs with the entry group, not the author
+     * group, because it removes the entry, not an author. The
+     * entry position label ("Entry N of M", Bug 617) sits at
+     * the start of the entry row: it is the visible feedback
+     * for a move, updating in the form fill after each move.
+     * @note Two rows, not one row with a vertical bar: one row
+     * with the longer labels measures 532 px wide, past the
+     * 526 px that drives the 968 px window minimum, and the bar
+     * makes it 540 px. Two rows measure 374 px wide, so the
+     * window width stays 968 px; the page grows from 859 px to
+     * 890 px tall, so the window minimum height goes from
+     * 954 px to 985 px. That height cost is the trade-off for
+     * holding the width.
+     */
+    QHBoxLayout* EntryAuthorButtons = new QHBoxLayout();
+    EntryAuthorButtons->addWidget(AddReferenceAuthorButton);
+    EntryAuthorButtons->addWidget(_RemoveReferenceAuthorButton);
+    EntryAuthorButtons->addStretch(1);
+    // The entry position label (Bug 617): the visible feedback
+    // for an entry move. It sits at the start of the entry
+    // buttons row and reads "Entry N of M", where M is the
+    // number of all the references in this list - the entries
+    // and includes the move considers, in their shared order.
+    // It updates in the form fill after every move, so a click
+    // that moves the entry changes the number on this page,
+    // where the user is looking.
+    _ReferenceEntryPositionLabel = new QLabel(ReferenceEntryPageWidget);
+    _ReferenceEntryPositionLabel->hide();
+    QHBoxLayout* EntryMoveButtons = new QHBoxLayout();
+    EntryMoveButtons->addWidget(_ReferenceEntryPositionLabel);
+    EntryMoveButtons->addWidget(RemoveEntryButton);
+    EntryMoveButtons->addWidget(_MoveEntryUpButton);
+    EntryMoveButtons->addWidget(_MoveEntryDownButton);
+    EntryMoveButtons->addStretch(1);
+    QVBoxLayout* EntryButtons = new QVBoxLayout();
+    EntryButtons->setContentsMargins(0, 0, 0, 0);
+    EntryButtons->addLayout(EntryAuthorButtons);
+    EntryButtons->addLayout(EntryMoveButtons);
     QFormLayout* ReferenceEntryLayout = new QFormLayout(ReferenceEntryPageWidget);
     ReferenceEntryLayout->addRow(tr("Section:"), ReferenceSectionWidget);
     ReferenceEntryLayout->addRow(tr("Anchor *:"), _ReferenceAnchorEdit);
@@ -2479,6 +2819,18 @@ MainWindow::MainWindow(QWidget* Parent)
     _BoilerplateEdit->SetSpellChecker(_SpellChecker.get());
     _BoilerplateEdit->SetDocument(&_Document);
     _BoilerplateEdit->SetBibCache(&_BibCache);
+    // Bug 449: the XML tab's Edit XML box validates through the
+    // owner and reloads the whole document through the owner.
+    _BoilerplateEdit->SetXmlValidateText(
+        [this](const QString& Text, bool WholeDocument) {
+            return ValidateEditedXmlText(Text, WholeDocument);
+        });
+    _BoilerplateEdit->SetXmlApplyFullDocument(
+        [this](const QString& Text, QString& Error) {
+            return ApplyFullDocumentXml(Text, Error);
+        });
+    connect(_BoilerplateEdit, &TextEditor::EditXmlRequested,
+            this, &MainWindow::OnEditXmlRequested);
     connect(_BoilerplateEdit, &TextEditor::TextChanged, this, &MainWindow::OnBoilerplateBodyEdited);
     connect(_BoilerplateEdit, &TextEditor::LinkActivated, this, &MainWindow::OnLinkActivated);
     connect(_BoilerplateEdit, &TextEditor::MakeReferenceRequested, this,
@@ -2567,6 +2919,8 @@ MainWindow::MainWindow(QWidget* Parent)
                                                    NewAnchor, SetAnchor);
                 }
             });
+    connect(_BoilerplateEdit, &TextEditor::StatusMessageRequested, this,
+            &MainWindow::OnStatusMessageRequested);
     _BoilerplatePreservedLabel = new QLabel(_BoilerplateSectionsWidget);
     _BoilerplatePreservedLabel->setWordWrap(true);
     _AddBoilerplateSectionButton = new QPushButton(tr("Add Section"), _BoilerplateSectionsWidget);
@@ -2781,6 +3135,18 @@ MainWindow::MainWindow(QWidget* Parent)
     _SettingsNoteEdit->SetSpellChecker(_SpellChecker.get());
     _SettingsNoteEdit->SetDocument(&_Document);
     _SettingsNoteEdit->SetBibCache(&_BibCache);
+    // Bug 449: the XML tab's Edit XML box validates through the
+    // owner and reloads the whole document through the owner.
+    _SettingsNoteEdit->SetXmlValidateText(
+        [this](const QString& Text, bool WholeDocument) {
+            return ValidateEditedXmlText(Text, WholeDocument);
+        });
+    _SettingsNoteEdit->SetXmlApplyFullDocument(
+        [this](const QString& Text, QString& Error) {
+            return ApplyFullDocumentXml(Text, Error);
+        });
+    connect(_SettingsNoteEdit, &TextEditor::EditXmlRequested,
+            this, &MainWindow::OnEditXmlRequested);
     connect(_SettingsNoteEdit, &TextEditor::TextChanged,
             this, &MainWindow::OnSettingsNoteEdited);
     connect(_SettingsNoteEdit, &TextEditor::LinkActivated, this,
@@ -2872,6 +3238,8 @@ MainWindow::MainWindow(QWidget* Parent)
                                                    NewAnchor, SetAnchor);
                 }
             });
+    connect(_SettingsNoteEdit, &TextEditor::StatusMessageRequested, this,
+            &MainWindow::OnStatusMessageRequested);
     QPushButton* RemoveNoteButton = new QPushButton(tr("Remove Note"), _SettingsNoteGroup);
     RemoveNoteButton->setToolTip(tr("Remove this note from the draft."));
     connect(RemoveNoteButton, &QPushButton::clicked, this, &MainWindow::OnRemoveNote);
@@ -3277,12 +3645,18 @@ MainWindow::MainWindow(QWidget* Parent)
     Splitter->setStretchFactor(0, 1);
     Splitter->setStretchFactor(1, 3);
 
-    QPushButton* SaveButton = new QPushButton(tr("Save"), this);
-    SaveButton->setToolTip(tr("Save the draft as XML."));
-    connect(SaveButton, &QPushButton::clicked, this, &MainWindow::OnSave);
-    QPushButton* RunButton = new QPushButton(tr("Run xml2rfc"), this);
-    RunButton->setToolTip(tr("Run xml2rfc on the saved file."));
-    connect(RunButton, &QPushButton::clicked, this, &MainWindow::OnRunXml2rfc);
+    // Bug 436: the formats page's Save button is the same action
+    // as File > Save, so it follows the modified flag with it
+    // (see SetModified); it starts disabled, as the menu Save
+    // does. The Run button stays enabled while a draft is
+    // published: running xml2rfc is viewing, not editing.
+    _BottomSaveButton = new QPushButton(tr("Save"), this);
+    _BottomSaveButton->setToolTip(tr("Save the draft as XML."));
+    _BottomSaveButton->setEnabled(false);
+    connect(_BottomSaveButton, &QPushButton::clicked, this, &MainWindow::OnSave);
+    _RunXml2rfcButton = new QPushButton(tr("Run xml2rfc"), this);
+    _RunXml2rfcButton->setToolTip(tr("Run xml2rfc on the saved file."));
+    connect(_RunXml2rfcButton, &QPushButton::clicked, this, &MainWindow::OnRunXml2rfc);
     // The output formats for the run: any combination may be
     // checked, and one run produces every checked format (Bug
     // 320). The choices are remembered across runs; Text alone
@@ -3339,9 +3713,9 @@ MainWindow::MainWindow(QWidget* Parent)
     BottomButtons->addWidget(TextGroup);
     BottomButtons->addWidget(PdfGroup);
     BottomButtons->addWidget(HtmlGroup);
-    BottomButtons->addWidget(RunButton);
+    BottomButtons->addWidget(_RunXml2rfcButton);
     BottomButtons->addStretch(1);
-    BottomButtons->addWidget(SaveButton);
+    BottomButtons->addWidget(_BottomSaveButton);
 
     QWidget* Central = new QWidget(this);
     QVBoxLayout* CentralLayout = new QVBoxLayout(Central);
@@ -3392,11 +3766,35 @@ void MainWindow::SetDocument(const DocDocument& Document, const QString& FilePat
     // Bug 502 fix: see OpenDraftFile — the abstract editor is not
     // current for this document until its page is filled.
     _AbstractEditCurrent = false;
+    // Bug 447: a different document starts in the per-section
+    // view. The reset is shared by every pane, and the sync
+    // below brings the visible boxes in line at once; the rest
+    // follow on their next refresh.
+    TextEditor::ResetFullDocumentView();
+    if (_SectionBodyEdit != nullptr) {
+        _SectionBodyEdit->SyncFullDocumentCheck();
+    }
+    if (_AbstractEdit != nullptr) {
+        _AbstractEdit->SyncFullDocumentCheck();
+    }
+    if (_SettingsNoteEdit != nullptr) {
+        _SettingsNoteEdit->SyncFullDocumentCheck();
+    }
+    if (_BoilerplateEdit != nullptr) {
+        _BoilerplateEdit->SyncFullDocumentCheck();
+    }
     _FilePath = FilePath;
     UpdateProjectDictionary();
     _SelectedKey = QStringLiteral("title");
     // A new draft starts modified: its file is not written yet.
     SetModified(true);
+    _DocumentLoaded = true;
+    // Bug 436: lock the UI when the loaded document already
+    // carries the published marker (a new version copied from a
+    // published draft, when the copy kept the marker). This runs
+    // before the outline rebuild, so the rebuild's fill
+    // functions compute their enablement on the locked state.
+    ApplyPublishedReadOnly(_Document.HasPublishedMarker());
     RebuildOutline();
     UpdateViewButtons();
 }
@@ -3440,6 +3838,16 @@ void MainWindow::OpenDraftFile(const QString& Path)
     // Bug 528 fix: the section body editor is likewise not current
     // for this file until its page is filled.
     _SectionBodyCurrent = false;
+    // Bug 447: a different document starts in the per-section
+    // view. The reset is shared by every pane; the Clear calls
+    // below bring those panes' boxes in line, and the boilerplate
+    // pane follows on its next refresh. The reset runs before
+    // the Clear calls, with no refresh fired, so no pane shows
+    // the old document's full view while the new one loads.
+    TextEditor::ResetFullDocumentView();
+    if (_BoilerplateEdit != nullptr) {
+        _BoilerplateEdit->SyncFullDocumentCheck();
+    }
     // Bug 528 fix: the detail editors keep their displayed text
     // across a reload -- they refill only when their page is
     // re-selected -- so opening the same file again showed the
@@ -3470,6 +3878,12 @@ void MainWindow::OpenDraftFile(const QString& Path)
     UpdateProjectDictionary();
     _SelectedKey = QStringLiteral("docset");
     SetModified(false);
+    _DocumentLoaded = true;
+    // Bug 436: lock the UI when the opened draft carries the
+    // published marker. This runs before the outline rebuild,
+    // so the rebuild's fill functions compute their enablement
+    // on the locked state.
+    ApplyPublishedReadOnly(_Document.HasPublishedMarker());
     RebuildOutline();
     statusBar()->showMessage(tr("Opened %1.").arg(Path));
     // Deprecated items (Doug, 2026-11-29): a document holding
@@ -3593,6 +4007,14 @@ void MainWindow::OpenDraftFile(const QString& Path)
     AddRecentFile(Path);
     RebuildRecentMenu();
     UpdateViewButtons();
+    // Bug 436: the open ends by naming the published state, so
+    // it is not lost under the validation message above: a
+    // published draft opens read-only.
+    if (_PublishedReadOnly) {
+        statusBar()->showMessage(
+            tr("Opened %1. This draft is published and read-only.")
+                .arg(Path));
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent* Event)
@@ -4038,6 +4460,19 @@ void MainWindow::OnOutlineContextMenu(const QPoint& Pos)
     // top-level required section: demoting one would unseat it
     // from the top level, which the Remove and Move guards forbid.
     DemoteAction->setEnabled(Index > 0 && !Required);
+    // Bug 436: a published draft is read-only. The menu still
+    // opens, so the user sees the actions, but every one of
+    // them is disabled: adding, inserting, removing, moving,
+    // promoting, and demoting sections all edit the document.
+    if (_PublishedReadOnly) {
+        AddAction->setEnabled(false);
+        InsertAction->setEnabled(false);
+        RemoveAction->setEnabled(false);
+        UpAction->setEnabled(false);
+        DownAction->setEnabled(false);
+        PromoteAction->setEnabled(false);
+        DemoteAction->setEnabled(false);
+    }
     // The position arrives in viewport coordinates, as for the
     // text edit's menu, so it maps through the viewport.
     Menu.exec(_Outline->viewport()->mapToGlobal(Pos));
@@ -4451,26 +4886,127 @@ bool MainWindow::CheckOutputFilesForLocks()
     return false;
 }
 
+void MainWindow::OnGenerateSvgForAllFigures()
+{
+    // The batch command in the section body editor does the
+    // work (confirmation, generation, summary). When at least
+    // one figure gained or replaced an SVG version, the document
+    // is marked modified and the outline and section body are
+    // reloaded, then the figures that gained a new SVG version
+    // are switched to show it. The cursor is restored after the
+    // reload (the same pattern as the Bug 428 cursor restore).
+    int CursorPos = _SectionBodyEdit->CursorPosition();
+    QStringList ShownKeys;
+    if (!_SectionBodyEdit->GenerateSvgForAllFigures(ShownKeys)) {
+        return;
+    }
+    SetModified(true);
+    RebuildOutline();
+    FillSectionForm();
+    _SectionBodyEdit->ShowSvgVersionsForFigures(ShownKeys);
+    _SectionBodyEdit->SetCursorPosition(CursorPos);
+}
+
+void MainWindow::OnMarkAsPublished()
+{
+    // The action is disabled once the marker is there, so this
+    // guard covers only a stale call.
+    if (_Document.HasPublishedMarker()) {
+        return;
+    }
+    // Pending XML edits belong in the model before the marker
+    // is built: the authors and editors come from the model.
+    // A parse error is shown by ApplyXmlEdits, and marking
+    // stops so nothing is recorded from a stale model.
+    if (!ApplyPendingXmlEdits()) {
+        return;
+    }
+    // A draft that is not ready to save cannot keep the marker:
+    // marking it and then locking the UI would leave the
+    // problems unfixable without discarding the marker, so
+    // refuse here, with the same list Save shows.
+    QStringList Found = _Document.Problems();
+    if (!Found.isEmpty()) {
+        QMessageBox::warning(this, tr("Mark as Published"),
+                             tr("The draft is not ready to mark as published:\n%1")
+                                 .arg(Found.join(QStringLiteral("\n"))));
+        return;
+    }
+    QMessageBox Box(QMessageBox::Question, tr("Mark as Published"),
+                    tr("This draft will be marked as published. A comment will be added "
+                       "at the start of the draft recording all authors and editors, "
+                       "the date and time, and the versions of InternetDraftsEditor "
+                       "and xml2rfc. The draft will then be read-only: it can still "
+                       "be viewed, validated, and run through xml2rfc, but it can "
+                       "no longer be edited. Save the draft to keep the marker. "
+                       "To keep working on the draft, create a new version with "
+                       "File > New Draft.\n\nMark this draft as published?"),
+                    QMessageBox::NoButton, this);
+    QPushButton* MarkButton =
+        Box.addButton(tr("Mark as Published"), QMessageBox::AcceptRole);
+    Box.addButton(QMessageBox::Cancel);
+    Box.setDefaultButton(MarkButton);
+    Box.exec();
+    if (Box.clickedButton() != MarkButton) {
+        return;
+    }
+    DocPublishedInfo Info;
+    Info.Authors = _Document.FrontAuthorFullnames();
+    Info.Editors = _Document.FrontEditorFullnames();
+    // ISO 8601 with the local offset, built by hand:
+    // QDateTime's ISODate form carries no offset, and the
+    // marker records when the draft was published in local time.
+    QDateTime Now = QDateTime::currentDateTime();
+    int OffsetSeconds = Now.offsetFromUtc();
+    QChar Sign = OffsetSeconds < 0 ? QLatin1Char('-') : QLatin1Char('+');
+    int AbsOffset = OffsetSeconds < 0 ? -OffsetSeconds : OffsetSeconds;
+    Info.Date = Now.toString(QStringLiteral("yyyy-MM-ddThh:mm:ss")) + Sign +
+        QStringLiteral("%1:%2")
+            .arg(AbsOffset / 3600, 2, 10, QLatin1Char('0'))
+            .arg((AbsOffset % 3600) / 60, 2, 10, QLatin1Char('0'));
+    Info.DocEditorVersion = QCoreApplication::applicationVersion();
+    Info.Xml2rfcVersion = Xml2rfcVersion();
+    if (!_Document.AddPublishedMarker(Info)) {
+        QMessageBox::warning(this, tr("Mark as Published"),
+                             tr("The draft could not be marked as published."));
+        return;
+    }
+    SetModified(true);
+    ApplyPublishedReadOnly(_Document.HasPublishedMarker());
+    statusBar()->showMessage(
+        tr("Marked as published. Save the draft to keep the marker."));
+}
+
 void MainWindow::OnRunXml2rfc()
 {
-    if (_RunProcess->state() == QProcess::Running) {
+    if (_RunProcess->state() == QProcess::Running || !_RunQueue.isEmpty()) {
         statusBar()->showMessage(tr("xml2rfc is already running."));
         return;
     }
-    // One run produces every checked format (Bug 320). With
+    // Bug 419 (xml2rfc, Doug 2026-12-04): xml2rfc runs once per
+    // selected format, sequentially -- one invocation with
+    // --text, one with --pdf, one with --html, only for the
+    // formats checked. The old design (Bug 320) ran one
+    // combined invocation with every checked format, so a
+    // failure in one format stopped the others too: the text
+    // run failed because an artset had no ascii-art version,
+    // and the html and pdf were never produced. Now each
+    // format gets its own run, and a failure in one does not
+    // block the others. StartNextRun works through the queue;
+    // OnRunFinished starts the next run when one ends. With
     // nothing checked there is nothing to run, so ask before
     // asking about unsaved changes.
-    QStringList FormatArgs;
+    _RunQueue.clear();
     if (_TextFormatCheck->isChecked()) {
-        FormatArgs << QStringLiteral("--text");
+        _RunQueue << QStringLiteral("--text");
     }
     if (_PdfFormatCheck->isChecked()) {
-        FormatArgs << QStringLiteral("--pdf");
+        _RunQueue << QStringLiteral("--pdf");
     }
     if (_HtmlFormatCheck->isChecked()) {
-        FormatArgs << QStringLiteral("--html");
+        _RunQueue << QStringLiteral("--html");
     }
-    if (FormatArgs.isEmpty()) {
+    if (_RunQueue.isEmpty()) {
         QMessageBox::information(this, tr("Run xml2rfc"),
                                  tr("Check at least one output format: "
                                     "Text, PDF, or HTML."));
@@ -4510,12 +5046,38 @@ void MainWindow::OnRunXml2rfc()
         return;
     }
     _RunFailed = false;
+    _RunAnyFailed = false;
+    _RunCurrentFormat.clear();
     _RunLog->clear();
     _RunLogPending.clear();
     _RunCloseButton->setEnabled(false);
     _RunDialog->show();
     _RunDialog->raise();
+    StartNextRun();
+}
+
+void MainWindow::StartNextRun()
+{
+    if (_RunQueue.isEmpty()) {
+        // Every selected format has run. The Close button stays
+        // disabled until now, so the dialog cannot be closed
+        // while a set is still running.
+        _RunCurrentFormat.clear();
+        _RunCloseButton->setEnabled(true);
+        // A run may have produced the outputs the View buttons open.
+        UpdateViewButtons();
+        if (_RunAnyFailed) {
+            statusBar()->showMessage(
+                tr("xml2rfc finished with errors -- see the run log."));
+        } else {
+            statusBar()->showMessage(tr("xml2rfc finished."));
+        }
+        return;
+    }
+    _RunCurrentFormat = _RunQueue.takeFirst();
     QString Program = Xml2rfcPath();
+    QStringList Args;
+    Args << _RunCurrentFormat;
     // A draft that pulls in an external file through src needs
     // xml2rfc's local-file access (Bug 465); the flag is passed
     // only when the saved file actually uses src, so runs that
@@ -4523,13 +5085,13 @@ void MainWindow::OnRunXml2rfc()
     // arguments before the log line, so the log shows the full
     // command.
     if (SavedFileUsesSrc(_FilePath)) {
-        FormatArgs << QStringLiteral("--allow-local-file-access");
+        Args << QStringLiteral("--allow-local-file-access");
     }
     AppendRunLog(tr("Running: %1 %2 %3\n")
-                 .arg(Program, FormatArgs.join(QLatin1Char(' ')), _FilePath));
+                 .arg(Program, Args.join(QLatin1Char(' ')), _FilePath));
     _RunProcess->setWorkingDirectory(QFileInfo(_FilePath).absolutePath());
-    FormatArgs << _FilePath;
-    _RunProcess->start(Program, FormatArgs);
+    Args << _FilePath;
+    _RunProcess->start(Program, Args);
 }
 
 void MainWindow::OnFormatChoiceChanged()
@@ -4639,24 +5201,246 @@ void MainWindow::OnViewHtml()
     ViewOutput(QStringLiteral("html"));
 }
 
-void MainWindow::OnSetXml2rfcPath()
+/**
+ * @brief Shows the Preferences dialog: the application settings.
+ *
+ * The dialog is built group by group, so a later setting adds
+ * another group box here. It needs no document: it opens from
+ * the Settings menu with no draft open, and it edits only
+ * per-user QSettings, never the document. The buttons are
+ * OK, Apply, and Cancel. OK stores the settings and closes;
+ * Apply stores them and leaves the dialog open, so the font
+ * can be tried before closing; Cancel discards every
+ * edit, including a font that was never applied. The
+ * font takes effect when the settings are stored, not
+ * while the controls are still being changed.
+ *
+ * The xml2rfc path is the same QSettings key the old
+ * "Set xml2rfc Path..." menu item used, so the stored value
+ * stays in sync with what Xml2rfcPath() returns. An empty
+ * path means "not set": the key is removed instead of storing
+ * an empty string, so Xml2rfcPath() falls back to its
+ * "xml2rfc" default (storing "" would make every xml2rfc
+ * run fail to start). The author fields follow the Bug 413
+ * rule: an empty name stores nothing, so clearing the name
+ * cannot wipe the stored values; a non-empty name stores
+ * all three, even when the organization or email is empty.
+ * The font is the application display font, including the
+ * text pane, and never the produced document (Bug 451,
+ * Doug 2026-12-05): the family and size are stored under
+ * app/fontFamily and app/fontSize and applied with
+ * QApplication::setFont, so they reach the menus, dialogs,
+ * buttons, labels, and outline. The size also scales the
+ * text pane: the pane's character formats carry no point
+ * size, so they take their size from the document default
+ * font, which OnPreferences sets through
+ * TextEditor::SetDisplayFont (QApplication::setFont alone
+ * does not move it, harness-proven). The family applies to
+ * the UI and to the pane's proportional text; code keeps its
+ * Courier New family, at the new size, because its format
+ * sets the family explicitly. The family picker offers only
+ * families with the bold, italic, and bold-italic variations
+ * the application needs (FontFamilyHasRequiredStyles), so an
+ * unusable family cannot be chosen at all. The stored XML
+ * and the xml2rfc output are untouched: the writer emits XML
+ * from the document model, which has no font concept, and the
+ * xml2rfc run takes only the saved file and the program path,
+ * so the stored file is byte-identical apart from the user's
+ * own edits, whatever the font setting is. The family
+ * defaults to Arial and the size to 10 (today's value),
+ * range 8 to 24.
+ * Bug 451.
+ */
+bool MainWindow::FontFamilyHasRequiredStyles(const QString& Family)
 {
-    // Start where the current program lives, or at home when the
-    // current value is only a program name found on the PATH.
-    QString StartDir = QDir::homePath();
-    QFileInfo CurrentInfo(Xml2rfcPath());
-    if (CurrentInfo.isAbsolute()) {
-        StartDir = CurrentInfo.absolutePath();
+    bool HasBold = false;
+    bool HasItalic = false;
+    bool HasBoldItalic = false;
+    for (const QString& Style : QFontDatabase::styles(Family)) {
+        bool IsBold = QFontDatabase::bold(Family, Style);
+        // QFontDatabase::italic is true only for a true italic
+        // face: an oblique face (the slanted variant a family
+        // offers when it has no true italic) answers false,
+        // yet Qt renders italic requests with it, so it counts
+        // as the family's italic variation.
+        bool IsItalic = QFontDatabase::italic(Family, Style)
+            || Style.contains(QStringLiteral("Oblique"),
+                              Qt::CaseInsensitive);
+        if (IsBold && IsItalic) {
+            HasBoldItalic = true;
+        } else if (IsBold) {
+            HasBold = true;
+        } else if (IsItalic) {
+            HasItalic = true;
+        }
     }
-    QString Path = QFileDialog::getOpenFileName(
-        this, tr("xml2rfc Program"), StartDir,
-        tr("Programs (*.exe *.bat *.cmd);;All files (*)"));
-    if (Path.isEmpty()) {
-        return;
-    }
+    return HasBold && HasItalic && HasBoldItalic;
+}
+
+void MainWindow::OnPreferences()
+{
+    QDialog Dialog(this);
+    Dialog.setWindowTitle(tr("Preferences"));
+    Dialog.resize(560, 400);
+
     QSettings Settings;
-    Settings.setValue(QStringLiteral("xml2rfc/path"), Path);
-    statusBar()->showMessage(tr("xml2rfc path set to %1.").arg(Path));
+
+    QGroupBox* Xml2rfcBox = new QGroupBox(tr("xml2rfc"), &Dialog);
+    QLabel* Xml2rfcLabel = new QLabel(tr("Program:"), Xml2rfcBox);
+    QLineEdit* Xml2rfcEdit = new QLineEdit(Xml2rfcPath(), Xml2rfcBox);
+    QPushButton* Xml2rfcBrowseButton =
+        new QPushButton(tr("Browse..."), Xml2rfcBox);
+    QHBoxLayout* Xml2rfcLayout = new QHBoxLayout(Xml2rfcBox);
+    Xml2rfcLayout->addWidget(Xml2rfcLabel);
+    Xml2rfcLayout->addWidget(Xml2rfcEdit, 1);
+    Xml2rfcLayout->addWidget(Xml2rfcBrowseButton);
+
+    // The Browse button only fills the field: nothing is
+    // stored until OK or Apply. The file dialog is the one
+    // the old "Set xml2rfc Path..." menu item used: the same
+    // Programs filter, starting where the current program
+    // lives, or at home when the current value is only a
+    // program name found on the PATH.
+    connect(Xml2rfcBrowseButton, &QPushButton::clicked, this,
+            [this, Xml2rfcEdit]() {
+        QString StartDir = QDir::homePath();
+        QFileInfo CurrentInfo(Xml2rfcEdit->text().trimmed());
+        if (CurrentInfo.isAbsolute()) {
+            StartDir = CurrentInfo.absolutePath();
+        }
+        QString Path = QFileDialog::getOpenFileName(
+            this, tr("xml2rfc Program"), StartDir,
+            tr("Programs (*.exe *.bat *.cmd);;All files (*)"));
+        if (!Path.isEmpty()) {
+            Xml2rfcEdit->setText(Path);
+        }
+    });
+
+    QGroupBox* AuthorBox = new QGroupBox(tr("Author"), &Dialog);
+    QFormLayout* AuthorLayout = new QFormLayout(AuthorBox);
+    QLineEdit* AuthorNameEdit = new QLineEdit(
+        Settings.value(QStringLiteral("author/fullname")).toString(),
+        AuthorBox);
+    QLineEdit* AuthorOrganizationEdit = new QLineEdit(
+        Settings.value(QStringLiteral("author/organization")).toString(),
+        AuthorBox);
+    QLineEdit* AuthorEmailEdit = new QLineEdit(
+        Settings.value(QStringLiteral("author/email")).toString(),
+        AuthorBox);
+    AuthorLayout->addRow(tr("Full name:"), AuthorNameEdit);
+    AuthorLayout->addRow(tr("Organization:"), AuthorOrganizationEdit);
+    AuthorLayout->addRow(tr("Email:"), AuthorEmailEdit);
+
+    QGroupBox* FontBox = new QGroupBox(tr("Font"), &Dialog);
+    QFormLayout* FontLayout = new QFormLayout(FontBox);
+    QComboBox* FontFamilyCombo = new QComboBox(FontBox);
+    // Only families with the bold, italic, and bold-italic
+    // variations are offered (Bug 451, Doug 2026-12-05): a
+    // family without them cannot be picked, so the choice can
+    // never break bold or italic display in the UI or the text
+    // pane. Each entry shows in its own family, like a font
+    // combo box. When no family at all passes (a machine with
+    // no full family installed), the whole installed list is
+    // offered instead, so the box is never empty.
+    QStringList UsableFamilies;
+    for (const QString& Family : QFontDatabase::families()) {
+        if (FontFamilyHasRequiredStyles(Family)) {
+            UsableFamilies.append(Family);
+        }
+    }
+    if (UsableFamilies.isEmpty()) {
+        UsableFamilies = QFontDatabase::families();
+    }
+    for (const QString& Family : UsableFamilies) {
+        FontFamilyCombo->addItem(Family);
+        FontFamilyCombo->setItemData(FontFamilyCombo->count() - 1,
+                                     QFont(Family), Qt::FontRole);
+    }
+    // A stored family that is no longer offered (fonts changed
+    // since it was saved) falls back to Arial when Arial is
+    // offered, else to the first offered family, so the box
+    // always shows a real choice.
+    QString FontFamily = Settings.value(
+        QStringLiteral("app/fontFamily"),
+        QStringLiteral("Arial")).toString();
+    int FontFamilyIndex = UsableFamilies.indexOf(FontFamily);
+    if (FontFamilyIndex < 0) {
+        FontFamilyIndex =
+            UsableFamilies.indexOf(QStringLiteral("Arial"));
+    }
+    if (FontFamilyIndex < 0) {
+        FontFamilyIndex = 0;
+    }
+    FontFamilyCombo->setCurrentIndex(FontFamilyIndex);
+    QSpinBox* FontSizeSpin = new QSpinBox(FontBox);
+    FontSizeSpin->setRange(8, 24);
+    FontSizeSpin->setValue(
+        Settings.value(QStringLiteral("app/fontSize"), 10).toInt());
+    FontLayout->addRow(tr("Family:"), FontFamilyCombo);
+    FontLayout->addRow(tr("Size:"), FontSizeSpin);
+
+    // Stores every field, and applies the font at once.
+    // The dialog is modal, so the [&] captures below read
+    // this function's live stack frame while it is open.
+    auto ApplyPreferences = [&]() {
+        QSettings ApplySettings;
+        QString Xml2rfc = Xml2rfcEdit->text().trimmed();
+        if (Xml2rfc.isEmpty()) {
+            ApplySettings.remove(QStringLiteral("xml2rfc/path"));
+        } else {
+            ApplySettings.setValue(QStringLiteral("xml2rfc/path"), Xml2rfc);
+        }
+        QString AuthorName = AuthorNameEdit->text().trimmed();
+        if (!AuthorName.isEmpty()) {
+            ApplySettings.setValue(QStringLiteral("author/fullname"),
+                                   AuthorName);
+            ApplySettings.setValue(
+                QStringLiteral("author/organization"),
+                AuthorOrganizationEdit->text().trimmed());
+            ApplySettings.setValue(
+                QStringLiteral("author/email"),
+                AuthorEmailEdit->text().trimmed());
+        }
+        int FontSize = FontSizeSpin->value();
+        QString NewFontFamily = FontFamilyCombo->currentText();
+        ApplySettings.setValue(QStringLiteral("app/fontFamily"),
+                               NewFontFamily);
+        ApplySettings.setValue(QStringLiteral("app/fontSize"), FontSize);
+        QFont NewFont(NewFontFamily, FontSize);
+        QApplication::setFont(NewFont);
+        // The text panes take their display size from their
+        // document default font, which QApplication::setFont
+        // does not move: set it on every editor, so the pane
+        // scales with the UI (Bug 451).
+        _AbstractEdit->SetDisplayFont(NewFont);
+        _SectionBodyEdit->SetDisplayFont(NewFont);
+        _BoilerplateEdit->SetDisplayFont(NewFont);
+        _SettingsNoteEdit->SetDisplayFont(NewFont);
+    };
+
+    QDialogButtonBox* Buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Apply
+            | QDialogButtonBox::Cancel,
+        &Dialog);
+    connect(Buttons->button(QDialogButtonBox::Ok),
+            &QPushButton::clicked, &Dialog,
+            [&]() {
+                ApplyPreferences();
+                Dialog.accept();
+            });
+    connect(Buttons->button(QDialogButtonBox::Apply),
+            &QPushButton::clicked, &Dialog, ApplyPreferences);
+    connect(Buttons->button(QDialogButtonBox::Cancel),
+            &QPushButton::clicked, &Dialog, &QDialog::reject);
+
+    QVBoxLayout* Layout = new QVBoxLayout(&Dialog);
+    Layout->addWidget(Xml2rfcBox);
+    Layout->addWidget(AuthorBox);
+    Layout->addWidget(FontBox);
+    Layout->addStretch(1);
+    Layout->addWidget(Buttons);
+
+    Dialog.exec();
 }
 
 /**
@@ -5169,16 +5953,12 @@ void MainWindow::OnBibliography()
                 tr("There is no References list to add to."));
             return;
         }
-        xmlNsPtr XiNs =
-            DocDocument::EnsureXIncludeNamespace(_Document.RfcNode());
-        if (XiNs == nullptr) {
+        if (AddReferenceInclude(_Document.RfcNode(), Group, Entry.Url) ==
+            nullptr) {
             StatusLabel->setText(
                 tr("Could not add the included reference."));
             return;
         }
-        xmlNodePtr Include =
-            xmlNewChild(Group, XiNs, XmlChars("include"), nullptr);
-        DocDocument::SetNodeAttribute(Include, "href", Entry.Url);
         SetModified(true);
         // The citation goes to the cursor, so it is placed and
         // synced before the outline rebuild below: the rebuild
@@ -6775,7 +7555,12 @@ void MainWindow::OnAbout()
     box.setText(
         tr("InternetDraftsEditor %1<br>"
            "Built %2 %3<br><br>"
-           "Build 2026-11-30: Ctrl+click opens external references (Bug 594)<br><br>"
+           "Build 2026-12-04: aasvg SVG generation and SVG viewer (Bug 419 v4 - inline View SVG control)<br><br>"
+           "Build 2026-12-04: mark a draft published and lock it read-only (Bug 436)<br><br>"
+           "Build 2026-12-05: view the full document from the XML tab (Bug 447)<br><br>"
+           "Build 2026-12-05: edit the XML tab, validate, and reload (Bug 449)<br><br>"
+           "Build 2026-12-05: remove the start/stop tag menu items (Bug 620)<br><br>"
+           "Build 2026-12-05: application settings in Settings > Preferences (Bug 451)<br><br>"
            "An editor for IETF Internet-Drafts in RFCXML (xml2rfc) format.<br><br>"
            "Project page: <a href=\"https://github.com/RiverExplorer/InternetDraftEditor\" "
            "style=\"color: #6EA8FE;\">"
@@ -7106,6 +7891,51 @@ int MainWindow::FilterIncludeErrors(DocValidationResult& Result)
         }
     }
     if (!Resolved.isEmpty()) {
+        /**
+         * @brief Bug 618: the anchors of the direct references in
+         * the open document. An unexpected xi:include in a
+         * <references> list stops the validator from registering
+         * the IDs of the <reference> elements after it in that
+         * list, so an xref to one of those anchors is reported
+         * as an unknown ID even though the anchor is in the
+         * document. v3.rng types anchor as ID wherever it is
+         * allowed, so such an IDREF error is a false positive by
+         * definition and is dropped below. Include-provided
+         * anchors are not collected here: those stay on the
+         * Resolved path.
+         */
+        QSet<QString> DirectAnchors;
+        for (const QString& Path : _Document.ReferenceGroupPaths()) {
+            xmlNodePtr Group = _Document.ReferenceGroupAtPath(Path);
+            if (Group == nullptr) {
+                continue;
+            }
+            for (xmlNodePtr Entry : DocDocument::ReferenceEntries(Group)) {
+                QString Anchor =
+                    DocDocument::NodeAttribute(Entry, "anchor").trimmed();
+                if (!Anchor.isEmpty()) {
+                    DirectAnchors.insert(Anchor);
+                }
+            }
+            // A reference group provides its own anchor, and the
+            // entries inside it provide theirs.
+            for (xmlNodePtr GroupEntry :
+                 DocDocument::ReferenceGroupEntries(Group)) {
+                QString GroupAnchor =
+                    DocDocument::NodeAttribute(GroupEntry, "anchor").trimmed();
+                if (!GroupAnchor.isEmpty()) {
+                    DirectAnchors.insert(GroupAnchor);
+                }
+                for (xmlNodePtr Entry :
+                     DocDocument::ReferenceEntries(GroupEntry)) {
+                    QString Anchor =
+                        DocDocument::NodeAttribute(Entry, "anchor").trimmed();
+                    if (!Anchor.isEmpty()) {
+                        DirectAnchors.insert(Anchor);
+                    }
+                }
+            }
+        }
         // The report lines carry "Line N: " (Bug 485), so an include
         // error is matched to its include by line. When a line was
         // not recorded, include errors are paired with includes in
@@ -7131,8 +7961,12 @@ int MainWindow::FilterIncludeErrors(DocValidationResult& Result)
             } else {
                 QRegularExpressionMatch IdrefMatch = IdrefError.match(Error);
                 if (IdrefMatch.hasMatch()) {
-                    Drop = Resolved.values().contains(
-                        IdrefMatch.captured(1));
+                    // Bug 618: drop the error when the target is an
+                    // included anchor (Resolved) or a direct anchor
+                    // present in the open document (DirectAnchors).
+                    QString Target = IdrefMatch.captured(1);
+                    Drop = Resolved.values().contains(Target) ||
+                        DirectAnchors.contains(Target);
                 }
             }
             if (!Drop) {
@@ -7178,6 +8012,186 @@ void MainWindow::ReportAnchorCollisions(DocValidationResult& Result)
     }
 }
 
+DocValidationResult MainWindow::ValidateEditedXmlText(const QString& XmlText,
+                                                      bool WholeDocument)
+{
+    DocValidationResult Result;
+    Result.Valid = false;
+    Result.Checked = false;
+    QString Schema = FindSchemaPath();
+    if (Schema.isEmpty()) {
+        Result.Errors.append(
+            tr("The v3 schema (schemas/v3.rng) was not found next to the program. "
+               "Put the schemas folder beside InternetDraftsEditor.exe."));
+        statusBar()->showMessage(tr("Validation skipped: the v3 schema was not found."));
+    } else {
+        Result = ValidateRfcXmlText(XmlText, Schema);
+        // The candidate IS the document's next state, so the
+        // include filter runs on it directly. The ValidateAndReport
+        // Path gate (Path == _FilePath) does not apply here: the
+        // candidate has no file path yet, and its include lines
+        // are the candidate's own, so the filter pairs include
+        // errors with includes in file order when the lines do
+        // not match the open document's. Anchor collisions are
+        // not reported here: they read the old document, and the
+        // post-save check still covers them. The filter runs
+        // only when the text parsed: a parse failure has no
+        // includes to filter.
+        if (Result.Checked) {
+            FilterIncludeErrors(Result);
+        }
+        if (Result.Valid) {
+            statusBar()->showMessage(
+                tr("The edited XML matches the v3 schema."));
+        } else {
+            statusBar()->showMessage(
+                tr("The edited XML does not match the v3 schema."));
+        }
+    }
+    if (Result.Checked && !Result.Valid) {
+        QString Report = tr("Validating the edited XML\n");
+        if (!WholeDocument) {
+            Report += tr("Line numbers are for the whole document, not for the XML tab text.\n");
+        }
+        if (!Schema.isEmpty()) {
+            Report += tr("Schema: %1\n").arg(Schema);
+        }
+        Report += QStringLiteral("\n");
+        Report += Result.Errors.join(QStringLiteral("\n"));
+        Report += QStringLiteral("\n");
+        _ValidateLog->setPlainText(Report);
+        _ValidateDialog->show();
+        _ValidateDialog->raise();
+    }
+    return Result;
+}
+
+bool MainWindow::ApplyFullDocumentXml(const QString& XmlText, QString& Error)
+{
+    Error.clear();
+    // (1) Parse into a throwaway document. The parse error
+    // already carries its line, so the caller shows it as the
+    // XML error; the open document is untouched.
+    DocDocument Candidate;
+    if (!Candidate.ReadXmlText(XmlText, Error)) {
+        return false;
+    }
+    // (2) Validate the candidate text. On a schema failure the
+    // Validate dialog already showed the errors, so Error stays
+    // empty: the caller must not pop a second box for the same
+    // failure. When validation did not run at all (no schema),
+    // the parse above stands on its own, as a save does: the
+    // edit is not blocked by a missing schema.
+    DocValidationResult Checked = ValidateEditedXmlText(XmlText, true);
+    if (!Checked.Valid && Checked.Checked) {
+        return false;
+    }
+    // (3) Swap the document in. The editors are cleared first,
+    // while the old document still lives, so their refreshes are
+    // safe; assigning before clearing would leave them holding
+    // nodes of a freed tree. The *Current flags reset: the fills
+    // below set them again for the new document.
+    if (_SectionBodyEdit != nullptr) {
+        _SectionBodyEdit->Clear();
+    }
+    if (_AbstractEdit != nullptr) {
+        _AbstractEdit->Clear();
+    }
+    if (_SettingsNoteEdit != nullptr) {
+        _SettingsNoteEdit->Clear();
+    }
+    if (_BoilerplateEdit != nullptr) {
+        _BoilerplateEdit->Clear();
+    }
+    _Document = std::move(Candidate);
+    _SectionBodyCurrent = false;
+    _AbstractEditCurrent = false;
+    _BoilerplateEditCurrent = false;
+    ApplyPublishedReadOnly(_Document.HasPublishedMarker());
+    // Restore the current page: the section still shows when it
+    // survived the edit; otherwise the first section, or the
+    // document settings when the edit left no sections. Any
+    // other page restores through its own key, or falls back to
+    // the document settings when its node is gone.
+    if (_SelectedKey.startsWith(QStringLiteral("section:"))) {
+        if (FindSection(_SectionPath) == nullptr) {
+            QVector<xmlNodePtr> Top = _Document.TopSectionNodes();
+            _SelectedKey = Top.isEmpty()
+                ? QString()
+                : QStringLiteral("section:0");
+        }
+    }
+    RebuildOutline();
+    // The outline rebuild refills the shown page; reload the
+    // visible editor as well, so its XML tab shows the new tree.
+    TextEditor* Visible = VisibleTextEditor();
+    if (Visible != nullptr) {
+        ReloadEditorFromModel(Visible);
+    }
+    // The full view stays on: the user is still in it. The sync
+    // brings every pane's Edit XML box in line with the lock
+    // state the new marker may have changed.
+    if (_SectionBodyEdit != nullptr) {
+        _SectionBodyEdit->SyncFullDocumentCheck();
+    }
+    if (_AbstractEdit != nullptr) {
+        _AbstractEdit->SyncFullDocumentCheck();
+    }
+    if (_SettingsNoteEdit != nullptr) {
+        _SettingsNoteEdit->SyncFullDocumentCheck();
+    }
+    if (_BoilerplateEdit != nullptr) {
+        _BoilerplateEdit->SyncFullDocumentCheck();
+    }
+    SetModified(true);
+    UpdateWindowTitle();
+    // (4) A reload that dropped content the reader could not
+    // keep warns the same way a save does (Bug 546): the edit
+    // may have held title or organization markup the reader
+    // trims, and a silent trim would lose it without a trace.
+    if (_Document.HadSkippedContent) {
+        QString Message;
+        if (!_Document.SkippedDetails.isEmpty()) {
+            const int ShownLimit = 20;
+            QStringList Shown = _Document.SkippedDetails.mid(0, ShownLimit);
+            if (_Document.SkippedDetails.size() > ShownLimit) {
+                Shown.append(tr("... and %1 more.")
+                                 .arg(_Document.SkippedDetails.size() - ShownLimit));
+            }
+            Message = tr("The edited XML holds some details this version could not keep. "
+                         "Reloading dropped these details:\n%1")
+                          .arg(Shown.join(QStringLiteral("\n")));
+        } else {
+            Message = tr("The edited XML holds some details this version could not keep "
+                         "(markup inside a title, for example). Reloading dropped those details.");
+        }
+        QMessageBox::warning(this, tr("Reloaded XML"), Message);
+    }
+    statusBar()->showMessage(tr("Reloaded the edited XML."));
+    return true;
+}
+
+void MainWindow::OnEditXmlRequested()
+{
+    // Bug 449: the pre-edit save, best-effort. A clean draft
+    // needs no save. A save that fails still enters edit mode:
+    // the in-memory model is untouched by a failed save, and
+    // blocking edit mode on a save problem would strand the user.
+    if (!_Modified) {
+        return;
+    }
+    if (_FilePath.isEmpty()) {
+        OnSaveAs();
+    } else {
+        SaveToFile(_FilePath);
+    }
+    if (_Modified) {
+        statusBar()->showMessage(
+            tr("The draft could not be saved before editing, so the file on disk is not the pre-edit state."),
+            10000);
+    }
+}
+
 void MainWindow::OnRunOutput()
 {
     AppendRunLog(QString::fromUtf8(_RunProcess->readAllStandardOutput()));
@@ -7188,9 +8202,24 @@ void MainWindow::OnRunErrorOutput()
     AppendRunLog(QString::fromUtf8(_RunProcess->readAllStandardError()));
 }
 
+/**
+ * @brief Returns the output extension for an xml2rfc format argument.
+ * @param Format One of "--text", "--pdf", "--html".
+ * @return "txt", "pdf", or "html".
+ */
+static QString RunExtensionForFormat(const QString& Format)
+{
+    if (Format == QLatin1String("--pdf")) {
+        return QStringLiteral("pdf");
+    }
+    if (Format == QLatin1String("--html")) {
+        return QStringLiteral("html");
+    }
+    return QStringLiteral("txt");
+}
+
 void MainWindow::OnRunFinished(int ExitCode, QProcess::ExitStatus /*ExitStatus*/)
 {
-    _RunCloseButton->setEnabled(true);
     // Bug 541: flush any partial line AppendRunLog was holding
     // (a final line with no trailing newline). It goes through
     // the same filter, so a trailing GIO warning is dropped
@@ -7214,21 +8243,28 @@ void MainWindow::OnRunFinished(int ExitCode, QProcess::ExitStatus /*ExitStatus*/
     if (_RunFailed) {
         return;
     }
+    // Report this format's result, then start the next format
+    // in the queue (Bug 419). A failure here does not stop the
+    // remaining formats; the Close button stays disabled until
+    // the queue is empty (StartNextRun re-enables it).
+    QString Extension = RunExtensionForFormat(_RunCurrentFormat);
     AppendRunLog(tr("\nxml2rfc finished with exit code %1.\n").arg(ExitCode));
     if (ExitCode == 0) {
-        QFileInfo Info(_FilePath);
-        QString TextPath = QDir(Info.absolutePath()).filePath(
-            Info.completeBaseName() + QStringLiteral(".txt"));
-        if (QFile::exists(TextPath)) {
-            AppendRunLog(tr("Wrote %1.\n").arg(TextPath));
-            statusBar()->showMessage(tr("xml2rfc wrote %1.").arg(TextPath));
+        QString OutputPath = OutputFilePath(Extension);
+        if (!OutputPath.isEmpty() && QFile::exists(OutputPath)) {
+            AppendRunLog(tr("Wrote %1.\n").arg(OutputPath));
+            statusBar()->showMessage(tr("xml2rfc wrote %1.").arg(OutputPath));
         } else {
-            AppendRunLog(tr("No .txt file was produced.\n"));
-            statusBar()->showMessage(tr("xml2rfc finished, but no .txt file was produced."));
+            AppendRunLog(tr("No .%1 file was produced.\n").arg(Extension));
+            statusBar()->showMessage(
+                tr("xml2rfc finished, but no .%1 file was produced.")
+                    .arg(Extension));
         }
     } else {
+        _RunAnyFailed = true;
         statusBar()->showMessage(tr("xml2rfc failed with exit code %1.").arg(ExitCode));
     }
+    StartNextRun();
 }
 
 void MainWindow::OnRunFailed(QProcess::ProcessError Error)
@@ -7238,9 +8274,13 @@ void MainWindow::OnRunFailed(QProcess::ProcessError Error)
         return;
     }
     _RunFailed = true;
+    // xml2rfc could not start at all, so the remaining formats
+    // would fail the same way: abandon the set.
+    _RunQueue.clear();
+    _RunCurrentFormat.clear();
     _RunCloseButton->setEnabled(true);
     AppendRunLog(tr("Could not start xml2rfc: %1\n"
-                    "Check the xml2rfc path (Settings > Set xml2rfc Path...).\n")
+                    "Check the xml2rfc path (Settings > Preferences).\n")
         .arg(_RunProcess->errorString()));
     statusBar()->showMessage(tr("Could not start xml2rfc."));
 }
@@ -7703,6 +8743,10 @@ void MainWindow::FillBoilerplateSection()
         DocDocument::NodeAttribute(Section, "xml:base"));
     _BoilerplateXmlLangEdit->setText(
         DocDocument::NodeAttribute(Section, "xml:lang"));
+    // Bug 447: the editor shows this boilerplate section.
+    _BoilerplateEdit->SetBodyParent(
+        TextEditor::BodyParentKind::Boilerplate,
+        QString::number(_BoilerplateSectionIndex));
     _BoilerplateEdit->SetBodyNodes(DocDocument::BodyNodes(Section));
     _BoilerplateEditCurrent = true;
     QVector<DocPreservedItem> Preserved =
@@ -8051,9 +9095,11 @@ void MainWindow::FillAbstractAttributes()
     QSignalBlocker BlockLang(_AbstractLangEdit);
     xmlNodePtr Abstract = AbstractNodeOf(_Document);
     bool HasAbstract = Abstract != nullptr;
-    _AbstractAnchorEdit->setEnabled(HasAbstract);
-    _AbstractBaseEdit->setEnabled(HasAbstract);
-    _AbstractLangEdit->setEnabled(HasAbstract);
+    // Bug 436: while the draft is published and read-only the
+    // edits stay disabled, even when an abstract exists.
+    _AbstractAnchorEdit->setEnabled(HasAbstract && !_PublishedReadOnly);
+    _AbstractBaseEdit->setEnabled(HasAbstract && !_PublishedReadOnly);
+    _AbstractLangEdit->setEnabled(HasAbstract && !_PublishedReadOnly);
     _AbstractAnchorEdit->setText(
         HasAbstract ? DocDocument::NodeAttribute(Abstract, "anchor")
                     : QString());
@@ -8383,6 +9429,15 @@ void MainWindow::OnSectionBodyEdited()
 }
 
 /**
+ * @brief Shows a message from a text editor on the status bar.
+ * @param Message The message to show.
+ */
+void MainWindow::OnStatusMessageRequested(const QString& Message)
+{
+    statusBar()->showMessage(Message);
+}
+
+/**
  * @brief The outline path of a section node (Bug 529).
  * @param Wanted The section node to find, borrowed.
  * @param Sections The sections to search, borrowed.
@@ -8410,12 +9465,57 @@ static bool FindSectionPath(xmlNodePtr Wanted,
 }
 
 /**
+ * @brief The list's top-level references in document order (Bug 617).
+ *
+ * The shared reference order: a list's direct <reference>
+ * entries and its <xi:include> nodes, in document order, as
+ * one list. The position in this list is the shared position
+ * every part of the editor uses for a top-level reference -
+ * its outline index, its position label, its grey-out, and
+ * its outline key are all this one number. A <referencegroup>
+ * is a container, not a reference, so it is not in the list
+ * and does not consume a position; entries inside a group
+ * keep their own group-local order.
+ *
+ * The list is built by pointer membership in the existing
+ * filters, so the xi:include namespace check and the entry
+ * filter are reused exactly, with no DocModel change.
+ * @param Group The reference list node (borrowed).
+ * @return The list's direct entries and includes, in file order.
+ */
+static QVector<xmlNodePtr> ReferenceItems(xmlNodePtr Group)
+{
+    QVector<xmlNodePtr> Items;
+    if (Group == nullptr) {
+        return Items;
+    }
+    QVector<xmlNodePtr> Entries = DocDocument::ReferenceEntries(Group);
+    QVector<xmlNodePtr> Includes = DocDocument::ReferenceIncludeNodes(Group);
+    for (xmlNodePtr Child = Group->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type != XML_ELEMENT_NODE) {
+            continue;
+        }
+        if (Entries.contains(Child) || Includes.contains(Child)) {
+            Items.append(Child);
+        }
+    }
+    return Items;
+}
+
+/**
  * @brief The outline key of a reference entry node (Bug 529).
  * @param Wanted The <reference> node to find, borrowed.
  * @param Groups The reference lists to search, borrowed.
  * @param GroupPath The list's path so far (empty at the top).
  * @param Key Receives the key ("refentry:0.2").
  * @return True when the node is an entry in these lists.
+ *
+ * The number in the key is the entry's shared position among
+ * all the list's references (Bug 617): direct entries and
+ * included references share one order, so the key counts
+ * includes too. Entries inside a reference group keep their
+ * group-local key, with a "g" marker for the group index.
  */
 static bool FindReferenceKey(xmlNodePtr Wanted,
                              const QVector<xmlNodePtr>& Groups,
@@ -8430,11 +9530,11 @@ static bool FindReferenceKey(xmlNodePtr Wanted,
                              Here, Key)) {
             return true;
         }
-        QVector<xmlNodePtr> Entries = DocDocument::ReferenceEntries(Groups[g]);
-        for (int e = 0; e < Entries.size(); ++e) {
-            if (Entries[e] == Wanted) {
+        QVector<xmlNodePtr> Items = ReferenceItems(Groups[g]);
+        for (int i = 0; i < Items.size(); ++i) {
+            if (Items[i] == Wanted) {
                 Key = QStringLiteral("refentry:") + Here +
-                      QStringLiteral(".") + QString::number(e);
+                      QStringLiteral(".") + QString::number(i);
                 return true;
             }
         }
@@ -8502,6 +9602,11 @@ static bool FindReferenceGroupEntryKey(xmlNodePtr Wanted,
  * @param GroupPath The list's path so far (empty at the top).
  * @param Key Receives the key ("refinclude:0.1").
  * @return True when an include in these lists carries the anchor.
+ *
+ * The number in the key is the include's shared position among
+ * all the list's references (Bug 617): direct entries and
+ * included references share one order, so the key counts
+ * direct entries too.
  */
 static bool FindIncludeKey(const QString& Anchor,
                            const QVector<xmlNodePtr>& Groups,
@@ -8516,10 +9621,12 @@ static bool FindIncludeKey(const QString& Anchor,
                            Here, Key)) {
             return true;
         }
-        QVector<xmlNodePtr> Includes =
-            DocDocument::ReferenceIncludeNodes(Groups[g]);
-        for (int i = 0; i < Includes.size(); ++i) {
-            QString Href = DocDocument::NodeAttribute(Includes[i], "href");
+        QVector<xmlNodePtr> Items = ReferenceItems(Groups[g]);
+        for (int i = 0; i < Items.size(); ++i) {
+            if (!DocDocument::NodeNameEquals(Items[i], "include")) {
+                continue;
+            }
+            QString Href = DocDocument::NodeAttribute(Items[i], "href");
             if (DocDocument::ReferenceAnchorFromIncludeHref(Href) == Anchor) {
                 Key = QStringLiteral("refinclude:") + Here +
                       QStringLiteral(".") + QString::number(i);
@@ -8887,12 +9994,19 @@ void MainWindow::AddReferenceGroupItem(QTreeWidgetItem* Parent, xmlNodePtr Group
         AddReferenceGroupItem(GroupItem, Nested[n],
                               Path + QStringLiteral(".") + QString::number(n));
     }
-    // Entries and groups share the list in file order, so the
-    // outline walks the children in order and adds each in turn.
-    // A plain entry carries its entry index; an entry inside a
-    // group carries the group index and then its entry index.
-    int EntryIndex = 0;
+    // Entries, includes, and groups share the list in file
+    // order, so the outline walks the children in order and
+    // adds each in turn. A direct entry and an included
+    // reference share one position: the running count of
+    // entries and includes seen so far (Bug 617), so the
+    // outline order, the position label, and the outline key
+    // all use the same number. A group is a container, not a
+    // reference, so it takes no shared position; an entry
+    // inside a group carries the group index and then its
+    // group-local entry index.
+    int SharedIndex = 0;
     int GroupEntryIndex = 0;
+    QVector<xmlNodePtr> Includes = DocDocument::ReferenceIncludeNodes(Group);
     for (xmlNodePtr Child = Group->children; Child != nullptr;
          Child = Child->next) {
         if (Child->type != XML_ELEMENT_NODE) {
@@ -8913,9 +10027,23 @@ void MainWindow::AddReferenceGroupItem(QTreeWidgetItem* Parent, xmlNodePtr Group
             EntryItem->setText(0, Label.isEmpty() ? tr("(untitled)") : Label);
             EntryItem->setData(0, Qt::UserRole, KindReferenceEntry);
             EntryItem->setData(0, Qt::UserRole + 1, Path);
-            EntryItem->setData(0, Qt::UserRole + 2, EntryIndex);
+            EntryItem->setData(0, Qt::UserRole + 2, SharedIndex);
             EntryItem->setData(0, Qt::UserRole + 3, -1);
-            ++EntryIndex;
+            ++SharedIndex;
+        } else if (Includes.contains(Child)) {
+            // Included references are entries too, fetched by
+            // xml2rfc rather than written in the file: they list
+            // under their group by the anchor their href carries,
+            // marked included so they are not mistaken for an
+            // editable entry. They take a shared position like a
+            // direct entry, in the file order they sit in.
+            xmlNodePtr Include = Child;
+            QTreeWidgetItem* IncludeItem = new QTreeWidgetItem(GroupItem);
+            IncludeItem->setText(0, IncludeLabel(Include));
+            IncludeItem->setData(0, Qt::UserRole, KindReferenceInclude);
+            IncludeItem->setData(0, Qt::UserRole + 1, Path);
+            IncludeItem->setData(0, Qt::UserRole + 2, SharedIndex);
+            ++SharedIndex;
         } else if (DocDocument::NodeNameEquals(Child, "referencegroup")) {
             xmlNodePtr GroupEntry = Child;
             QTreeWidgetItem* GroupEntryItem = new QTreeWidgetItem(GroupItem);
@@ -8945,19 +10073,6 @@ void MainWindow::AddReferenceGroupItem(QTreeWidgetItem* Parent, xmlNodePtr Group
             }
             ++GroupEntryIndex;
         }
-    }
-    // Included references are entries too, fetched by xml2rfc
-    // rather than written in the file: they list under their
-    // group by the anchor their href carries, marked included
-    // so they are not mistaken for an editable entry.
-    QVector<xmlNodePtr> Includes = DocDocument::ReferenceIncludeNodes(Group);
-    for (int i = 0; i < Includes.size(); ++i) {
-        xmlNodePtr Include = Includes[i];
-        QTreeWidgetItem* IncludeItem = new QTreeWidgetItem(GroupItem);
-        IncludeItem->setText(0, IncludeLabel(Include));
-        IncludeItem->setData(0, Qt::UserRole, KindReferenceInclude);
-        IncludeItem->setData(0, Qt::UserRole + 1, Path);
-        IncludeItem->setData(0, Qt::UserRole + 2, i);
     }
 }
 
@@ -8999,16 +10114,21 @@ void MainWindow::RefreshSectionControls(QTreeWidgetItem* Item)
     // required section relative to an existing one. Add is never
     // disabled; with no section selected it goes at the end of the
     // free body sections, before the required back-matter (Bug 512).
-    _InsertSectionButton->setEnabled(IsSection);
-    _RemoveSectionButton->setEnabled(IsSection && !Required);
-    _MoveUpButton->setEnabled(CanMoveUp);
-    _MoveDownButton->setEnabled(CanMoveDown);
+    // Bug 436: while the draft is published and read-only every
+    // one of these stays disabled instead.
+    _InsertSectionButton->setEnabled(IsSection && !_PublishedReadOnly);
+    _RemoveSectionButton->setEnabled(IsSection && !Required &&
+                                     !_PublishedReadOnly);
+    _MoveUpButton->setEnabled(CanMoveUp && !_PublishedReadOnly);
+    _MoveDownButton->setEnabled(CanMoveDown && !_PublishedReadOnly);
     // A recommended section's title is fixed like a required
     // one's, but it can be removed and moved freely (Bug 427),
     // so only the title edit takes the recommended lock. The
     // same label carries both notes, with its text set here.
-    _SectionTitleEdit->setEnabled(!Required && !Recommended);
-    _EditSectionTitleButton->setEnabled(!Required && !Recommended);
+    _SectionTitleEdit->setEnabled(!Required && !Recommended &&
+                                  !_PublishedReadOnly);
+    _EditSectionTitleButton->setEnabled(!Required && !Recommended &&
+                                        !_PublishedReadOnly);
     if (Required) {
         _SectionRequiredLabel->setText(
             tr("This is a required section. Its title, position, and "
@@ -9065,6 +10185,9 @@ void MainWindow::ShowDetailsFor(QTreeWidgetItem* Item)
         break;
     case KindAbstract: {
         QSignalBlocker Blocker(_AbstractEdit);
+        // Bug 447: the editor shows the abstract.
+        _AbstractEdit->SetBodyParent(TextEditor::BodyParentKind::Abstract,
+                                     QString());
         _AbstractEdit->SetBodyNodes(_Document.AbstractBodyNodes());
         // Bug 502 fix: from here on the editor holds this document's
         // abstract, so its edits may sync back into the model.
@@ -9319,6 +10442,9 @@ void MainWindow::FillDocumentSettingsForm()
         _SettingsNoteRemoveCheck->setChecked(
             DocDocument::NodeAttribute(Note, "removeInRFC") ==
             QLatin1String("true"));
+        // Bug 447: the editor shows the first note.
+        _SettingsNoteEdit->SetBodyParent(TextEditor::BodyParentKind::Note,
+                                         QStringLiteral("0"));
         _SettingsNoteEdit->SetBodyNodes(DocDocument::BodyNodes(Note));
         _SettingsNoteEdit->SetPreservedNodes(
             DocDocument::PreservedBodyNodes(Note));
@@ -9577,6 +10703,19 @@ xmlNodePtr MainWindow::FindReferenceEntry(const QString& Group, int Entry)
     return Entries[Entry];
 }
 
+xmlNodePtr MainWindow::FindReferenceItem(const QString& Group, int Position)
+{
+    xmlNodePtr List = FindReferenceGroup(Group);
+    if (List == nullptr) {
+        return nullptr;
+    }
+    QVector<xmlNodePtr> Items = ReferenceItems(List);
+    if (Position < 0 || Position >= Items.size()) {
+        return nullptr;
+    }
+    return Items[Position];
+}
+
 xmlNodePtr MainWindow::FindReferenceGroupEntry(const QString& Group, int GroupIndex)
 {
     xmlNodePtr List = FindReferenceGroup(Group);
@@ -9611,7 +10750,18 @@ xmlNodePtr MainWindow::ShownReferenceEntry()
                                          _ReferenceEntryGroupIndex,
                                          _ReferenceEntryIndex);
     }
-    return FindReferenceEntry(_ReferenceGroupPath, _ReferenceEntryIndex);
+    // The plain index is the shared position among all the
+    // list's references (Bug 617), so the node at that position
+    // must be a direct entry: an include there means a stale
+    // index, and the form shows nothing rather than editing
+    // the wrong node.
+    xmlNodePtr Item = FindReferenceItem(_ReferenceGroupPath,
+                                        _ReferenceEntryIndex);
+    if (Item == nullptr ||
+        !DocDocument::NodeNameEquals(Item, "reference")) {
+        return nullptr;
+    }
+    return Item;
 }
 
 QString MainWindow::ShownReferenceEntryKey() const
@@ -9705,12 +10855,18 @@ void MainWindow::FillReferenceGroupForm()
         _AddReferenceEntryButton->setEnabled(false);
         _AddReferenceGroupButton->setEnabled(false);
         _AddNestedListButton->setEnabled(false);
+        _MoveGroupUpButton->setEnabled(false);
+        _MoveGroupDownButton->setEnabled(false);
+        _ReferenceGroupPositionLabel->hide();
         _ReferenceIncludeLabel->clear();
         _RemoveReferenceIncludeButton->setEnabled(false);
+        _MoveReferenceIncludeUpButton->setEnabled(false);
+        _MoveReferenceIncludeDownButton->setEnabled(false);
         _ReferenceIncludeNormativeRadio->setEnabled(false);
         _ReferenceIncludeNormativeRadio->setChecked(false);
         _ReferenceIncludeInformativeRadio->setEnabled(false);
         _ReferenceIncludeInformativeRadio->setChecked(false);
+        _ReferenceIncludeExplanationLabel->hide();
         _DisplayReferenceTable->setRowCount(0);
         _ReferenceGroupPreservedLabel->hide();
         return;
@@ -9722,30 +10878,119 @@ void MainWindow::FillReferenceGroupForm()
     // list takes either, and the first child decides.
     bool HasNested = DocDocument::ReferenceGroupHasNestedLists(Group);
     bool HasEntries = DocDocument::ReferenceGroupHasEntries(Group);
-    _AddReferenceEntryButton->setEnabled(!HasNested);
-    _AddReferenceGroupButton->setEnabled(!HasNested);
-    _AddNestedListButton->setEnabled(!HasEntries);
+    // Bug 436: while the draft is published and read-only the
+    // buttons stay disabled, even where the list would take
+    // the action.
+    _AddReferenceEntryButton->setEnabled(!HasNested && !_PublishedReadOnly);
+    _AddReferenceGroupButton->setEnabled(!HasNested && !_PublishedReadOnly);
+    _AddNestedListButton->setEnabled(!HasEntries && !_PublishedReadOnly);
+    /**
+     * @brief Grey out the section buttons at the ends (Bug 617).
+     *
+     * The buttons move this list among its sibling lists; at
+     * the first sibling there is nowhere up to move, and at
+     * the last sibling nowhere down, so the button greys out
+     * instead of doing nothing when clicked. The handlers keep
+     * their guards as defence; a disabled button cannot be
+     * clicked, but the guard still covers a stale call.
+     */
+    QVector<xmlNodePtr> Siblings;
+    int SiblingIndex = -1;
+    bool HasSiblings = ReferenceGroupSiblings(
+        _Document, _ReferenceGroupPath, Siblings, SiblingIndex);
+    _MoveGroupUpButton->setEnabled(HasSiblings && SiblingIndex > 0 &&
+                                   !_PublishedReadOnly);
+    _MoveGroupDownButton->setEnabled(
+        HasSiblings && SiblingIndex + 1 < Siblings.size() &&
+        !_PublishedReadOnly);
+    /**
+     * @brief The section position (Bug 617): visible feedback
+     *        for a section move.
+     *
+     * The label reads "Section N of M", where M is the number
+     * of sibling lists. A click that moves the section changes
+     * the number on this page, where the user is looking, and
+     * "Section 1 of 1" says why both move buttons are greyed
+     * out. It is set here, in the fill, so it updates whenever
+     * the fill re-runs after a move.
+     */
+    if (HasSiblings) {
+        _ReferenceGroupPositionLabel->setText(
+            tr("Section %1 of %2").arg(SiblingIndex + 1).arg(Siblings.size()));
+        _ReferenceGroupPositionLabel->show();
+    } else {
+        _ReferenceGroupPositionLabel->hide();
+    }
     // The remove for an included reference acts on the include
     // the author picked in the outline; with the list itself
-    // picked there is no include to remove.
-    QVector<xmlNodePtr> Includes = DocDocument::ReferenceIncludeNodes(Group);
+    // picked there is no include to remove. The index is the
+    // shared position among all the list's references (Bug
+    // 617), so the node at that position must be an include:
+    // a direct entry there means a stale index, and the form
+    // treats it as no include selected.
+    QVector<xmlNodePtr> Items = ReferenceItems(Group);
     xmlNodePtr Include = nullptr;
     if (_ReferenceIncludeIndex >= 0 &&
-        _ReferenceIncludeIndex < Includes.size()) {
-        Include = Includes[_ReferenceIncludeIndex];
+        _ReferenceIncludeIndex < Items.size() &&
+        DocDocument::NodeNameEquals(Items[_ReferenceIncludeIndex],
+                                    "include")) {
+        Include = Items[_ReferenceIncludeIndex];
     }
     if (Include == nullptr) {
         _ReferenceIncludeLabel->clear();
         _RemoveReferenceIncludeButton->setEnabled(false);
+        _MoveReferenceIncludeUpButton->setEnabled(false);
+        _MoveReferenceIncludeDownButton->setEnabled(false);
+        _ReferenceIncludeExplanationLabel->hide();
+        // The list itself is selected, so the section buttons
+        // belong to this page again (Bug 617, round 2): show
+        // them, and the position label as the sibling block
+        // above already set it. The enabled state stays as the
+        // sibling block set it; show and hide are separate
+        // from enabled.
+        _MoveGroupUpButton->show();
+        _MoveGroupDownButton->show();
     } else {
-        _ReferenceIncludeLabel->setText(IncludeLabel(Include));
-        _RemoveReferenceIncludeButton->setEnabled(true);
+        // The include label carries its position among all the
+        // list's references (Bug 617): "Name (N of M)" is the
+        // visible feedback for an include move - a click that
+        // moves the include changes the number on this page.
+        // "Name (1 of 1)" says why both move buttons are
+        // greyed out. The position is appended after the name
+        // instead of going through tr() with the name, so a
+        // '%' in a name cannot disturb the placeholders.
+        _ReferenceIncludeLabel->setText(
+            IncludeLabel(Include) + tr(" (%1 of %2)")
+                .arg(_ReferenceIncludeIndex + 1).arg(Items.size()));
+        _RemoveReferenceIncludeButton->setEnabled(!_PublishedReadOnly);
+        _ReferenceIncludeExplanationLabel->show();
+        // The include buttons grey out at the ends, as the
+        // section buttons do (Bug 617): at the first reference
+        // there is nowhere up to move, and at the last reference
+        // nowhere down.
+        _MoveReferenceIncludeUpButton->setEnabled(
+            _ReferenceIncludeIndex > 0 && !_PublishedReadOnly);
+        _MoveReferenceIncludeDownButton->setEnabled(
+            _ReferenceIncludeIndex + 1 < Items.size() &&
+            !_PublishedReadOnly);
+        // A reference is selected, so the section buttons do
+        // not belong to this page (Bug 617, round 2): the
+        // section they would move is not what is selected.
+        // Hide them and their position label until the list
+        // itself is selected again.
+        _MoveGroupUpButton->hide();
+        _MoveGroupDownButton->hide();
+        _ReferenceGroupPositionLabel->hide();
     }
     // The section radios move the picked included reference; with
     // no include picked they have nothing to move. The checked
     // one names the list the include already sits in, if any.
-    _ReferenceIncludeNormativeRadio->setEnabled(Include != nullptr);
-    _ReferenceIncludeInformativeRadio->setEnabled(Include != nullptr);
+    // Bug 436: while the draft is published and read-only the
+    // radios stay disabled, even with an include picked.
+    _ReferenceIncludeNormativeRadio->setEnabled(Include != nullptr &&
+                                                !_PublishedReadOnly);
+    _ReferenceIncludeInformativeRadio->setEnabled(Include != nullptr &&
+                                                  !_PublishedReadOnly);
     QString Section = DocDocument::ChildText(Group, "name");
     _ReferenceIncludeNormativeRadio->setChecked(
         Include != nullptr &&
@@ -9814,9 +11059,57 @@ void MainWindow::FillReferenceEntryForm()
         _ReferenceAuthorList->clear();
         _ReferenceAuthorIndex = -1;
         FillReferenceAuthorFields();
+        _MoveEntryUpButton->setEnabled(false);
+        _MoveEntryDownButton->setEnabled(false);
+        _ReferenceEntryPositionLabel->hide();
         _ReferenceEntryPreservedLabel->hide();
         return;
     }
+    /**
+     * @brief Grey out the entry buttons at the ends (Bug 617).
+     *
+     * The buttons move this entry among all the list's
+     * references; at the first reference there is nowhere up
+     * to move, and at the last reference nowhere down, so the
+     * button greys out instead of doing nothing when clicked.
+     * The entries live in the shown list, or in the shown
+     * list's reference group when the entry sits inside one,
+     * as in OnMoveReferenceEntryUp and OnMoveReferenceEntryDown,
+     * whose guards stay as defence. Inside a group the move
+     * considers only the group's own entries.
+     */
+    xmlNodePtr EntryParent = (_ReferenceEntryGroupIndex >= 0)
+        ? FindReferenceGroupEntry(_ReferenceGroupPath,
+                                  _ReferenceEntryGroupIndex)
+        : FindReferenceGroup(_ReferenceGroupPath);
+    QVector<xmlNodePtr> Entries = EntryParent == nullptr
+        ? QVector<xmlNodePtr>()
+        : (_ReferenceEntryGroupIndex >= 0
+            ? DocDocument::ReferenceEntries(EntryParent)
+            : ReferenceItems(EntryParent));
+    _MoveEntryUpButton->setEnabled(_ReferenceEntryIndex > 0 &&
+                                   !_PublishedReadOnly);
+    _MoveEntryDownButton->setEnabled(
+        _ReferenceEntryIndex + 1 < Entries.size() && !_PublishedReadOnly);
+    /**
+     * @brief The entry position (Bug 617): visible feedback for
+     *        an entry move.
+     *
+     * The label reads "Entry N of M", where M is the number of
+     * all the references in this list - the entries and
+     * includes the move considers, in their shared order. A
+     * click that moves the entry changes the number on this
+     * page, where the user is looking, instead of only
+     * shifting the entry in the outline. "Entry 1 of 1" says
+     * why both move buttons are greyed out: the entry is the
+     * only reference in its list. Inside a group M is the
+     * number of the group's own entries. It is set here, in
+     * the fill, so it updates whenever the fill re-runs after
+     * a move.
+     */
+    _ReferenceEntryPositionLabel->setText(
+        tr("Entry %1 of %2").arg(_ReferenceEntryIndex + 1).arg(Entries.size()));
+    _ReferenceEntryPositionLabel->show();
     // The checked section radio names the list this entry sits
     // in, if it is a section list; an entry in a flat list has
     // neither checked.
@@ -9934,16 +11227,18 @@ void MainWindow::FillReferenceAuthorFields()
     QSignalBlocker BlockEditorRadio(_ReferenceEditorRadio);
     xmlNodePtr Author = ShownReferenceAuthor();
     bool HasAuthor = Author != nullptr;
-    _ReferenceAuthorFullnameEdit->setEnabled(HasAuthor);
-    _ReferenceAuthorInitialsEdit->setEnabled(HasAuthor);
-    _ReferenceAuthorSurnameEdit->setEnabled(HasAuthor);
-    _ReferenceAuthorOrganizationEdit->setEnabled(HasAuthor);
-    _ReferenceAuthorEmailEdit->setEnabled(HasAuthor);
-    _ReferenceAuthorPhoneEdit->setEnabled(HasAuthor);
-    _ReferenceAuthorUriEdit->setEnabled(HasAuthor);
-    _ReferenceAuthorRadio->setEnabled(HasAuthor);
-    _ReferenceEditorRadio->setEnabled(HasAuthor);
-    _RemoveReferenceAuthorButton->setEnabled(HasAuthor);
+    // Bug 436: while the draft is published and read-only the
+    // fields stay disabled, even when an author is shown.
+    _ReferenceAuthorFullnameEdit->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _ReferenceAuthorInitialsEdit->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _ReferenceAuthorSurnameEdit->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _ReferenceAuthorOrganizationEdit->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _ReferenceAuthorEmailEdit->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _ReferenceAuthorPhoneEdit->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _ReferenceAuthorUriEdit->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _ReferenceAuthorRadio->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _ReferenceEditorRadio->setEnabled(HasAuthor && !_PublishedReadOnly);
+    _RemoveReferenceAuthorButton->setEnabled(HasAuthor && !_PublishedReadOnly);
     if (!HasAuthor) {
         _ReferenceAuthorFullnameEdit->clear();
         _ReferenceAuthorInitialsEdit->clear();
@@ -10278,6 +11573,186 @@ static QString RfcNumberFromAnchor(const QString& Anchor)
 }
 
 /**
+ * @brief The bibxml address for an RFC number.
+ * @param Digits The RFC number, digits only.
+ * @return The bib.ietf.org address for the RFC.
+ */
+static QString RfcBibliographyUrl(const QString& Digits)
+{
+    return QStringLiteral(
+        "https://bib.ietf.org/public/rfc/bibxml/reference.RFC.") +
+        Digits + QStringLiteral(".xml");
+}
+
+/**
+ * @brief The draft name and version an anchor names, or false.
+ *
+ * A draft anchor is I-D.<name>, I-D.<name>-<NN>, draft-<name>-<NN>,
+ * or draft-<name>: the I-D. or draft- prefix comes off, and a
+ * trailing -<NN> is the version. The canonical anchor is the
+ * unversioned I-D form: the fetched file carries I-D.<name>,
+ * never the version or the draft- prefix.
+ * @param Anchor The anchor, as typed.
+ * @param BaseName Set to the draft name, without prefix or version.
+ * @param Version Set to the version digits, or empty when the
+ *        anchor carries none.
+ * @param CanonicalAnchor Set to the anchor the fetched file carries.
+ * @return True when the anchor is a draft form.
+ */
+static bool ParseDraftAnchor(const QString& Anchor, QString& BaseName,
+                             QString& Version, QString& CanonicalAnchor)
+{
+    QString Rest = Anchor.trimmed();
+    if (Rest.startsWith(QStringLiteral("I-D."),
+                        Qt::CaseInsensitive)) {
+        Rest = Rest.mid(4);
+    } else if (Rest.startsWith(QStringLiteral("draft-"),
+                               Qt::CaseInsensitive)) {
+        Rest = Rest.mid(6);
+    } else {
+        return false;
+    }
+    if (Rest.isEmpty() || Rest.contains(QLatin1Char(' '))) {
+        return false;
+    }
+    for (QChar Ch : Rest) {
+        if (!Ch.isLetterOrNumber() && Ch != QLatin1Char('-') &&
+            Ch != QLatin1Char('.')) {
+            return false;
+        }
+    }
+    Version.clear();
+    BaseName = Rest;
+    int Dash = Rest.lastIndexOf(QLatin1Char('-'));
+    if (Dash > 0 && Dash < Rest.length() - 1) {
+        QString Tail = Rest.mid(Dash + 1);
+        bool AllDigits = !Tail.isEmpty();
+        for (QChar Ch : Tail) {
+            if (!Ch.isDigit()) {
+                AllDigits = false;
+                break;
+            }
+        }
+        if (AllDigits) {
+            Version = Tail;
+            BaseName = Rest.left(Dash);
+        }
+    }
+    if (BaseName.isEmpty()) {
+        return false;
+    }
+    CanonicalAnchor = QStringLiteral("I-D.") + BaseName;
+    return true;
+}
+
+/**
+ * @brief The bibxml3 address for a draft name and version.
+ * @param BaseName The draft name, without prefix or version.
+ * @param Version The version digits.
+ * @return The bib.ietf.org address for that draft version.
+ */
+static QString DraftBibliographyUrl(const QString& BaseName,
+                                    const QString& Version)
+{
+    // The file name keeps the draft- prefix: bibxml3 serves
+    // reference.I-D.draft-<name>-<NN>.xml, while the anchor the
+    // file carries is the unversioned I-D.<name>. The form
+    // without draft- in the file name answers 404.
+    return QStringLiteral(
+        "https://bib.ietf.org/public/rfc/bibxml3/reference.I-D.draft-") +
+        BaseName + QStringLiteral("-") + Version +
+        QStringLiteral(".xml");
+}
+
+/**
+ * @brief The bibliography address for an anchor, or empty.
+ *
+ * An RFC anchor maps to its bibxml address, a versioned draft
+ * anchor to its bibxml3 address. An unversioned draft anchor
+ * maps to nothing yet and sets NeedsVersion: the caller asks
+ * the author for the version before building the address.
+ * Anything else (a local descriptive anchor, for example) is
+ * not look-up-able and maps to nothing with NeedsVersion false.
+ * The single mapping, shared by the "New reference from
+ * selection" flow and the "Cite a reference by anchor..." flow,
+ * so the two can never drift apart.
+ * @param Anchor The anchor, as typed.
+ * @param CanonicalAnchor Set to the anchor the fetched file
+ *        carries (RFC2119, or I-D.ietf-foo for a draft), or to
+ *        the anchor as typed when it is not look-up-able.
+ * @param NeedsVersion Set to true when the anchor is an
+ *        unversioned draft and a version is needed first.
+ * @return The bibliography address, or empty when the anchor
+ *         cannot be fetched as it stands.
+ */
+static QString BibliographyUrlForAnchor(const QString& Anchor,
+                                        QString& CanonicalAnchor,
+                                        bool& NeedsVersion)
+{
+    NeedsVersion = false;
+    CanonicalAnchor = Anchor.trimmed();
+    QString Digits = RfcNumberFromAnchor(Anchor);
+    if (!Digits.isEmpty()) {
+        CanonicalAnchor = QStringLiteral("RFC") + Digits;
+        return RfcBibliographyUrl(Digits);
+    }
+    QString BaseName;
+    QString Version;
+    QString Canonical;
+    if (ParseDraftAnchor(Anchor, BaseName, Version, Canonical)) {
+        CanonicalAnchor = Canonical;
+        if (Version.isEmpty()) {
+            NeedsVersion = true;
+            return QString();
+        }
+        return DraftBibliographyUrl(BaseName, Version);
+    }
+    return QString();
+}
+
+/**
+ * @brief Asks the author for a draft version number, or empty.
+ *
+ * The version is the digits after the last dash of a draft
+ * anchor (13 for draft-ietf-oauth-browser-based-apps-13). An
+ * empty or non-numeric answer is re-asked until the author
+ * gives digits or cancels.
+ * @param Parent The dialog parent.
+ * @param CanonicalAnchor The unversioned draft anchor, for the prompt.
+ * @return The version digits, or empty when the author cancels.
+ */
+static QString AskDraftVersion(QWidget* Parent,
+                               const QString& CanonicalAnchor)
+{
+    bool Ok = false;
+    QString Version = QInputDialog::getText(
+        Parent, QObject::tr("Draft Version"),
+        QObject::tr("Version number for %1 (for example 13):")
+            .arg(CanonicalAnchor),
+        QLineEdit::Normal, QString(), &Ok);
+    while (Ok) {
+        Version = Version.trimmed();
+        bool AllDigits = !Version.isEmpty();
+        for (QChar Ch : Version) {
+            if (!Ch.isDigit()) {
+                AllDigits = false;
+                break;
+            }
+        }
+        if (AllDigits) {
+            return Version;
+        }
+        Version = QInputDialog::getText(
+            Parent, QObject::tr("Draft Version"),
+            QObject::tr("Version number for %1 (digits only, for "
+                        "example 13):")
+                .arg(CanonicalAnchor),
+            QLineEdit::Normal, QString(), &Ok);
+    }
+    return QString();
+}
+
+/**
  * @brief True when any reference list already carries this anchor.
  * @param Document The document.
  * @param Cache The bibliography cache, for the anchor a cached
@@ -10554,9 +12029,14 @@ QString MainWindow::AddReferenceEntryToGroup(xmlNodePtr Group,
     xmlNodePtr Entry = xmlNewNode(nullptr, XmlChars("reference"));
     DocDocument::SetNodeAttribute(Entry, "anchor", Anchor);
     AppendReferenceEntry(Group, Entry);
+    // The new entry's shared position is where it landed in
+    // the combined list, not the last position (Bug 617):
+    // AppendReferenceEntry lands after the last direct entry,
+    // ahead of any included references that follow it, so its
+    // position is found by node, not by counting the list.
     _SelectedKey = QStringLiteral("refentry:") + GroupPath +
         QStringLiteral(".") +
-        QString::number(DocDocument::ReferenceEntries(Group).size() - 1);
+        QString::number(ReferenceItems(Group).indexOf(Entry));
     SetModified(true);
     RebuildOutline();
     return Anchor;
@@ -10611,6 +12091,12 @@ void MainWindow::HandleMakeReference(TextEditor* Editor, int Action,
     int SelectionStart = -1;
     int SelectionEnd = -1;
     Editor->SelectedRange(SelectionStart, SelectionEnd);
+    // Bug 428 v2: with no selection the range above is (-1, -1),
+    // so the cursor position itself is captured here too. The
+    // rebuild drops the live cursor to the start of the section,
+    // so without this the citation would land there instead of
+    // where the author was writing.
+    int CursorPosition = Editor->CursorPosition();
     if (Action == TextEditor::InternalReferenceAction) {
         if (Target == nullptr) {
             return;
@@ -10639,6 +12125,15 @@ void MainWindow::HandleMakeReference(TextEditor* Editor, int Action,
                            SelectionEnd);
         return;
     }
+    if (Action == TextEditor::CiteExternalByAnchorAction) {
+        if (Anchor.trimmed().isEmpty()) {
+            return;
+        }
+        HandleCiteExternalByAnchor(Editor, Anchor.trimmed(),
+                                   SelectionStart, SelectionEnd,
+                                   CursorPosition);
+        return;
+    }
     if (Action != TextEditor::NewReferenceAction ||
         Anchor.trimmed().isEmpty() || ListName.isEmpty()) {
         return;
@@ -10648,41 +12143,64 @@ void MainWindow::HandleMakeReference(TextEditor* Editor, int Action,
     if (Group == nullptr) {
         return;
     }
+    // Bug 428: an RFC or a draft anchor is fetched first, so the
+    // anchors its file provides are known before it is added. A
+    // group already in the document may provide this anchor
+    // inside itself (BCP14 provides RFC2119), and adding the
+    // include as well would carry the anchor twice. The anchor
+    // cited is the canonical form the fetched file carries
+    // (RFC2119, or I-D.ietf-foo for a draft), not the form as
+    // typed (rfc2119, draft-ietf-foo-13).
+    QString CanonicalAnchor;
+    bool NeedsVersion = false;
+    QString Href = BibliographyUrlForAnchor(Wanted, CanonicalAnchor,
+                                            NeedsVersion);
+    if (NeedsVersion) {
+        // An unversioned draft: the bibxml3 file name needs the
+        // version, so ask for it before fetching. Cancelling
+        // leaves the document untouched.
+        QString BaseName;
+        QString Version;
+        QString Canonical;
+        if (!ParseDraftAnchor(Wanted, BaseName, Version, Canonical)) {
+            return;
+        }
+        Version = AskDraftVersion(this, Canonical);
+        if (Version.isEmpty()) {
+            return;
+        }
+        Href = DraftBibliographyUrl(BaseName, Version);
+        CanonicalAnchor = Canonical;
+    }
     // Which form the cross-reference takes: the forms
     // published RFCs use. Asked once, up front, so the same
     // form is used whether the reference is new or already
-    // there, and whether it is an RFC or a placeholder.
+    // there, and whether it is an RFC or a placeholder. The
+    // canonical anchor is shown, so the form labels name the
+    // reference that will actually be cited.
     TextEditor::XrefForm Form = TextEditor::XrefForm::LinkText;
     QString Section;
-    if (!TextEditor::PickXrefForm(this, Wanted, Editor->SelectedText(),
-                                  Form, Section)) {
+    if (!TextEditor::PickXrefForm(this, CanonicalAnchor,
+                                  Editor->SelectedText(), Form, Section)) {
         return;
     }
-    QString RfcNumber = RfcNumberFromAnchor(Wanted);
-    if (!RfcNumber.isEmpty()) {
-        // An RFC include: fetch its file first, so the anchors
-        // it provides are known before it is added. A group
-        // already in the document may provide this anchor
-        // inside itself (BCP14 provides RFC2119), and adding
-        // the include as well would carry the anchor twice.
-        // The finish runs once, on the fetch; the selection was
-        // captured above, so a moved cursor cannot misplace
-        // the cross-reference.
-        QString Href = QStringLiteral(
-            "https://bib.ietf.org/public/rfc/bibxml/reference.RFC.") +
-            RfcNumber + QStringLiteral(".xml");
+    if (!Href.isEmpty()) {
+        // The finish runs once, on the fetch; the selection and
+        // the cursor position were captured above, so a moved
+        // cursor cannot misplace the cross-reference.
         statusBar()->showMessage(tr("Fetching bibliography entry..."));
         connect(&_BibCache, &BibCache::FetchFinished, this,
-            [this, Editor, Group, Wanted, Href, Form, Section,
-             SelectionStart, SelectionEnd]() {
-                FinishNewReference(Editor, Group, Wanted, Href, Form,
-                                   Section, SelectionStart, SelectionEnd);
+            [this, Editor, Group, CanonicalAnchor, Href, Form, Section,
+             SelectionStart, SelectionEnd, CursorPosition]() {
+                FinishNewReference(Editor, Group, CanonicalAnchor, Href,
+                                   Form, Section, SelectionStart,
+                                   SelectionEnd, CursorPosition);
             },
             Qt::SingleShotConnection);
         _BibCache.EnsureCached(QStringList(Href));
         return;
     }
-    // A placeholder (the anchor is not an RFC): the anchor is
+    // A placeholder (the anchor is not an RFC or a draft): the anchor is
     // all it provides, so the check runs against the document
     // as it stands.
     QString Clash;
@@ -10701,37 +12219,20 @@ void MainWindow::HandleMakeReference(TextEditor* Editor, int Action,
         if (Moved) {
             SetModified(true);
             RebuildOutline();
+            // Bug 428 v2: the rebuild moved the cursor to the
+            // start of the section; put it back before citing.
+            Editor->SetCursorPosition(CursorPosition);
         }
         Editor->InsertXref(Clash, Section, Form, SelectionStart,
                            SelectionEnd);
         return;
     }
-    {
-        // A placeholder: the anchor, with the title and author
-        // prefilled to say what still needs providing. The author
-        // completes it in the entry form. The entry is valid as
-        // it stands; only the placeholder text says it is not
-        // done. The author carries only the fullname: no
-        // initials or surname are invented for a placeholder,
-        // since the form writes each author field on its own
-        // and derived values would linger after the real name
-        // is typed in.
-        xmlNodePtr Entry = xmlNewNode(nullptr, XmlChars("reference"));
-        DocDocument::SetNodeAttribute(Entry, "anchor", Wanted);
-        xmlNodePtr Front = ReferenceFrontNode(Entry, true);
-        if (Front != nullptr) {
-            SetLeadingChildText(Front, "title",
-                                QStringLiteral("Please Supply Title"));
-            xmlNodePtr Author = xmlNewNode(nullptr, XmlChars("author"));
-            DocDocument::SetNodeAttribute(
-                Author, "fullname",
-                QStringLiteral("Please supply Author"));
-            xmlAddChild(Front, Author);
-        }
-        AppendReferenceEntry(Group, Entry);
-    }
+    AddPlaceholderReferenceEntry(Group, Wanted);
     SetModified(true);
     RebuildOutline();
+    // Bug 428 v2: the rebuild moved the cursor to the start of
+    // the section; put it back before citing.
+    Editor->SetCursorPosition(CursorPosition);
     Editor->InsertXref(Wanted, Section, Form, SelectionStart, SelectionEnd);
 }
 
@@ -10812,6 +12313,10 @@ void MainWindow::ReloadEditorFromModel(TextEditor* Editor)
         if (Section == nullptr) {
             return;
         }
+        // Bug 447: the editor shows this section, so the full
+        // document view folds its live body in here.
+        _SectionBodyEdit->SetBodyParent(TextEditor::BodyParentKind::Section,
+                                        _SectionPath);
         _SectionBodyEdit->SetBodyNodes(DocDocument::BodyNodes(Section));
         _SectionBodyEdit->SetPreservedNodes(
             DocDocument::PreservedBodyNodes(Section));
@@ -10820,6 +12325,9 @@ void MainWindow::ReloadEditorFromModel(TextEditor* Editor)
         // mirrors the _AbstractEditCurrent = true below.
         _SectionBodyCurrent = true;
     } else if (Editor == _AbstractEdit) {
+        // Bug 447: the editor shows the abstract.
+        _AbstractEdit->SetBodyParent(TextEditor::BodyParentKind::Abstract,
+                                     QString());
         _AbstractEdit->SetBodyNodes(_Document.AbstractBodyNodes());
         _AbstractEdit->SetPreservedNodes(_Document.AbstractPreservedNodes());
         _AbstractEditCurrent = true;
@@ -10829,6 +12337,9 @@ void MainWindow::ReloadEditorFromModel(TextEditor* Editor)
             return;
         }
         xmlNodePtr Note = Notes.first();
+        // Bug 447: the editor shows the first note.
+        _SettingsNoteEdit->SetBodyParent(TextEditor::BodyParentKind::Note,
+                                         QStringLiteral("0"));
         _SettingsNoteEdit->SetBodyNodes(DocDocument::BodyNodes(Note));
         _SettingsNoteEdit->SetPreservedNodes(
             DocDocument::PreservedBodyNodes(Note));
@@ -10837,6 +12348,10 @@ void MainWindow::ReloadEditorFromModel(TextEditor* Editor)
         if (Section == nullptr) {
             return;
         }
+        // Bug 447: the editor shows this boilerplate section.
+        _BoilerplateEdit->SetBodyParent(
+            TextEditor::BodyParentKind::Boilerplate,
+            QString::number(_BoilerplateSectionIndex));
         _BoilerplateEdit->SetBodyNodes(DocDocument::BodyNodes(Section));
         _BoilerplateEdit->SetPreservedNodes(
             DocDocument::PreservedBodyNodes(Section));
@@ -10847,11 +12362,33 @@ void MainWindow::ReloadEditorFromModel(TextEditor* Editor)
     Editor->RestoreSelection(Start, End);
 }
 
+TextEditor* MainWindow::VisibleTextEditor() const
+{
+    QTreeWidgetItem* Current =
+        (_Outline == nullptr) ? nullptr : _Outline->currentItem();
+    if (Current == nullptr) {
+        return nullptr;
+    }
+    switch (Current->data(0, Qt::UserRole).toInt()) {
+    case KindSection:
+        return _SectionBodyEdit;
+    case KindAbstract:
+        return _AbstractEdit;
+    case KindBoilerplate:
+        return _BoilerplateEdit;
+    case KindDocumentSettings:
+        return _SettingsNoteEdit;
+    default:
+        return nullptr;
+    }
+}
+
 void MainWindow::FinishNewReference(TextEditor* Editor, xmlNodePtr Group,
                                     const QString& Wanted, const QString& Href,
                                     TextEditor::XrefForm Form,
                                     const QString& Section,
-                                    int SelectionStart, int SelectionEnd)
+                                    int SelectionStart, int SelectionEnd,
+                                    int CursorPosition)
 {
     if (Editor == nullptr) {
         return;
@@ -10869,12 +12406,64 @@ void MainWindow::FinishNewReference(TextEditor* Editor, xmlNodePtr Group,
     if (!GroupLive) {
         return;
     }
+    // Bug 428: a failed fetch adds no xi:include. An unresolvable
+    // include is worse than a placeholder: the author is shown
+    // the failure and offered a placeholder entry instead, in
+    // the list they already chose. The old code added the include
+    // even when the fetch had failed; that is changed here.
+    if (!_BibCache.IsCached(Href)) {
+        QString Failure = _BibCache.FailedError(Href);
+        if (Failure.isEmpty()) {
+            Failure = tr("The download did not complete.");
+        }
+        QMessageBox::StandardButton Answer = QMessageBox::question(
+            this, tr("Could not fetch reference"),
+            tr("Could not fetch %1 from %2: %3\n\nAdd a placeholder "
+               "entry for %1 instead?")
+                .arg(Wanted, Href, Failure),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (Answer != QMessageBox::Yes) {
+            statusBar()->showMessage(
+                tr("Could not fetch %1: %2").arg(Wanted, Failure));
+            return;
+        }
+        QString Clash;
+        QString Provider;
+        if (FindProvidedAnchorClash(QStringList(Wanted), Clash,
+                                    Provider)) {
+            bool Moved = MoveReferenceIntoList(
+                FindAnchorProviderNode(Clash), Group);
+            statusBar()->showMessage(
+                tr("%1 already provides %2: citing the existing "
+                   "reference.")
+                    .arg(Provider, Clash));
+            if (Moved) {
+                SetModified(true);
+                RebuildOutline();
+                // Bug 428 v2: the rebuild moved the cursor to the
+                // start of the section; put it back before citing.
+                Editor->SetCursorPosition(CursorPosition);
+            }
+            Editor->InsertXref(Clash, Section, Form, SelectionStart,
+                               SelectionEnd);
+            return;
+        }
+        AddPlaceholderReferenceEntry(Group, Wanted);
+        SetModified(true);
+        RebuildOutline();
+        statusBar()->showMessage(
+            tr("Added a placeholder entry for %1.").arg(Wanted));
+        // Bug 428 v2: the rebuild moved the cursor to the start
+        // of the section; put it back before citing.
+        Editor->SetCursorPosition(CursorPosition);
+        Editor->InsertXref(Wanted, Section, Form, SelectionStart,
+                           SelectionEnd);
+        return;
+    }
     QStringList Provided = _BibCache.CachedAnchors(Href);
     if (Provided.isEmpty()) {
-        // The fetch failed, or the file carries nothing usable:
-        // fall back to the wanted anchor alone, so the direct
-        // check still runs. The failed download is reported at
-        // validation time.
+        // The cached file carries nothing usable: fall back to
+        // the wanted anchor alone, so the direct check still runs.
         Provided.append(Wanted);
     }
     QString Clash;
@@ -10892,6 +12481,9 @@ void MainWindow::FinishNewReference(TextEditor* Editor, xmlNodePtr Group,
         if (Moved) {
             SetModified(true);
             RebuildOutline();
+            // Bug 428 v2: the rebuild moved the cursor to the
+            // start of the section; put it back before citing.
+            Editor->SetCursorPosition(CursorPosition);
         }
         Editor->InsertXref(Clash, Section, Form, SelectionStart,
                            SelectionEnd);
@@ -10899,20 +12491,325 @@ void MainWindow::FinishNewReference(TextEditor* Editor, xmlNodePtr Group,
     }
     // xml2rfc pulls the full reference from its database; the
     // editor only supplies the tag. The included file IS the
-    // whole <reference>, so nothing else is needed.
-    xmlNsPtr XiNs =
-        DocDocument::EnsureXIncludeNamespace(_Document.RfcNode());
-    if (XiNs == nullptr) {
+    // whole <reference>, so nothing else is needed. The anchor
+    // cited is the one the fetched file carries, so a draft
+    // typed as draft-ietf-foo-13 is cited as I-D.ietf-foo.
+    QString CiteAnchor = _BibCache.CachedAnchor(Href);
+    if (CiteAnchor.isEmpty()) {
+        CiteAnchor = Wanted;
+    }
+    if (AddReferenceInclude(_Document.RfcNode(), Group, Href) == nullptr) {
         return;
     }
-    xmlNodePtr Include =
-        xmlNewChild(Group, XiNs, XmlChars("include"), nullptr);
-    DocDocument::SetNodeAttribute(Include, "href", Href);
     SetModified(true);
     RebuildOutline();
     statusBar()->showMessage(
-        tr("Added the included reference %1.").arg(Wanted));
-    Editor->InsertXref(Wanted, Section, Form, SelectionStart, SelectionEnd);
+        tr("Added the included reference %1.").arg(CiteAnchor));
+    // Bug 428 v2: the rebuild moved the cursor to the start of
+    // the section; put it back before citing.
+    Editor->SetCursorPosition(CursorPosition);
+    Editor->InsertXref(CiteAnchor, Section, Form, SelectionStart,
+                       SelectionEnd);
+}
+
+void MainWindow::HandleCiteExternalByAnchor(TextEditor* Editor,
+                                            const QString& Anchor,
+                                            int SelectionStart,
+                                            int SelectionEnd,
+                                            int CursorPosition)
+{
+    if (Editor == nullptr) {
+        return;
+    }
+    QString Wanted = Anchor.trimmed();
+    if (Wanted.isEmpty()) {
+        return;
+    }
+    // The canonical anchor the fetched file would carry, so a
+    // typed rfc2119 or draft-ietf-foo-13 matches the provided
+    // RFC2119 or I-D.ietf-foo. For an anchor that is not
+    // look-up-able the canonical anchor is the anchor as typed.
+    QString CanonicalAnchor;
+    bool NeedsVersion = false;
+    QString Href = BibliographyUrlForAnchor(Wanted, CanonicalAnchor,
+                                            NeedsVersion);
+    // Which form the cross-reference takes: the forms published
+    // RFCs use. Asked once, up front, so the same form is used
+    // whether the reference is already there, looked up, or a
+    // placeholder. The canonical anchor is shown, so the form
+    // labels name the reference that will actually be cited.
+    TextEditor::XrefForm Form = TextEditor::XrefForm::LinkText;
+    QString Section;
+    if (!TextEditor::PickXrefForm(this, CanonicalAnchor,
+                                  Editor->SelectedText(), Form, Section)) {
+        return;
+    }
+    // Already provided: cite it directly, with no lookup and no
+    // new include. The provided check covers direct entries,
+    // groups, and included references; the document check covers
+    // section, figure, and table anchors, which are citable too.
+    QMap<QString, QStringList> Provided = ProvidedAnchorProviders();
+    QString CiteAnchor;
+    if (Provided.contains(Wanted)) {
+        CiteAnchor = Wanted;
+    } else if (Provided.contains(CanonicalAnchor)) {
+        CiteAnchor = CanonicalAnchor;
+    } else if (DocDocument::DocumentHasAnchor(_Document.RfcNode(),
+                                              Wanted)) {
+        CiteAnchor = Wanted;
+    } else if (!CanonicalAnchor.isEmpty() &&
+               DocDocument::DocumentHasAnchor(_Document.RfcNode(),
+                                              CanonicalAnchor)) {
+        CiteAnchor = CanonicalAnchor;
+    }
+    if (!CiteAnchor.isEmpty()) {
+        statusBar()->showMessage(
+            tr("Citing the existing reference %1.").arg(CiteAnchor));
+        Editor->InsertXref(CiteAnchor, Section, Form, SelectionStart,
+                           SelectionEnd);
+        return;
+    }
+    if (NeedsVersion) {
+        // An unversioned draft: the bibxml3 file name needs the
+        // version, so ask for it before fetching. Cancelling
+        // leaves the document untouched.
+        QString BaseName;
+        QString Version;
+        QString Canonical;
+        if (!ParseDraftAnchor(Wanted, BaseName, Version, Canonical)) {
+            return;
+        }
+        Version = AskDraftVersion(this, Canonical);
+        if (Version.isEmpty()) {
+            return;
+        }
+        Href = DraftBibliographyUrl(BaseName, Version);
+        CanonicalAnchor = Canonical;
+    }
+    if (Href.isEmpty()) {
+        // Not an RFC or a draft, so it cannot be looked up:
+        // offer a placeholder entry instead, in a list the
+        // author picks.
+        QMessageBox::StandardButton Answer = QMessageBox::question(
+            this, tr("Cite a Reference by Anchor"),
+            tr("%1 is not an RFC or an Internet-Draft, so it cannot "
+               "be looked up at bib.ietf.org.\n\nAdd a placeholder "
+               "entry for %1 instead?")
+                .arg(Wanted),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (Answer != QMessageBox::Yes) {
+            return;
+        }
+        QString ListName;
+        if (!PickPlaceholderList(ListName)) {
+            return;
+        }
+        xmlNodePtr Group = EnsureReferenceList(ListName);
+        if (Group == nullptr) {
+            return;
+        }
+        AddPlaceholderReferenceEntry(Group, Wanted);
+        SetModified(true);
+        RebuildOutline();
+        statusBar()->showMessage(
+            tr("Added a placeholder entry for %1.").arg(Wanted));
+        // Bug 428 v2: the rebuild moved the cursor to the start
+        // of the section; put it back before citing.
+        Editor->SetCursorPosition(CursorPosition);
+        Editor->InsertXref(Wanted, Section, Form, SelectionStart,
+                           SelectionEnd);
+        return;
+    }
+    StartExternalReferenceLookup(Editor, CanonicalAnchor, Href,
+                                 Form, Section, SelectionStart,
+                                 SelectionEnd, CursorPosition);
+}
+
+void MainWindow::StartExternalReferenceLookup(
+    TextEditor* Editor,
+    const QString& CanonicalAnchor, const QString& Href,
+    TextEditor::XrefForm Form, const QString& Section,
+    int SelectionStart, int SelectionEnd, int CursorPosition)
+{
+    if (Editor == nullptr || Href.isEmpty()) {
+        return;
+    }
+    statusBar()->showMessage(tr("Fetching bibliography entry..."));
+    // The fetch took time: the author may have opened another
+    // document since. The finish only runs when the open
+    // document is still the one the lookup started in.
+    xmlNodePtr Rfc = _Document.RfcNode();
+    connect(&_BibCache, &BibCache::FetchFinished, this,
+        [this, Editor, CanonicalAnchor, Href, Form, Section,
+         SelectionStart, SelectionEnd, CursorPosition, Rfc]() {
+            if (_Document.RfcNode() != Rfc) {
+                return;
+            }
+            FinishExternalReferenceLookup(Editor, CanonicalAnchor,
+                                          Href, Form, Section,
+                                          SelectionStart, SelectionEnd,
+                                          CursorPosition);
+        },
+        Qt::SingleShotConnection);
+    _BibCache.EnsureCached(QStringList(Href));
+}
+
+void MainWindow::FinishExternalReferenceLookup(
+    TextEditor* Editor,
+    const QString& CanonicalAnchor, const QString& Href,
+    TextEditor::XrefForm Form, const QString& Section,
+    int SelectionStart, int SelectionEnd, int CursorPosition)
+{
+    if (Editor == nullptr || _Document.RfcNode() == nullptr) {
+        return;
+    }
+    // Bug 428: a failed fetch adds no xi:include. An unresolvable
+    // include is worse than a placeholder: the author is shown
+    // the failure and offered a placeholder entry instead.
+    if (!_BibCache.IsCached(Href)) {
+        QString Failure = _BibCache.FailedError(Href);
+        if (Failure.isEmpty()) {
+            Failure = tr("The download did not complete.");
+        }
+        QMessageBox::StandardButton Answer = QMessageBox::question(
+            this, tr("Could not fetch reference"),
+            tr("Could not fetch %1 from %2: %3\n\nAdd a placeholder "
+               "entry for %1 instead?")
+                .arg(CanonicalAnchor, Href, Failure),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (Answer != QMessageBox::Yes) {
+            statusBar()->showMessage(
+                tr("Could not fetch %1: %2").arg(CanonicalAnchor, Failure));
+            return;
+        }
+        QString ListName;
+        if (!PickPlaceholderList(ListName)) {
+            return;
+        }
+        xmlNodePtr Group = EnsureReferenceList(ListName);
+        if (Group == nullptr) {
+            return;
+        }
+        AddPlaceholderReferenceEntry(Group, CanonicalAnchor);
+        SetModified(true);
+        RebuildOutline();
+        statusBar()->showMessage(
+            tr("Added a placeholder entry for %1.").arg(CanonicalAnchor));
+        // Bug 428 v2: the rebuild moved the cursor to the start
+        // of the section; put it back before citing.
+        Editor->SetCursorPosition(CursorPosition);
+        Editor->InsertXref(CanonicalAnchor, Section, Form, SelectionStart,
+                           SelectionEnd);
+        return;
+    }
+    QStringList Provided = _BibCache.CachedAnchors(Href);
+    if (Provided.isEmpty()) {
+        Provided.append(CanonicalAnchor);
+    }
+    // The anchor is already provided (a group carries it inside
+    // itself, for example, or another include was added while
+    // the fetch ran): cite the existing reference instead of
+    // adding a second copy. The list is not chosen yet in this
+    // flow, so the existing reference stays where it is.
+    QString Clash;
+    QString Provider;
+    if (FindProvidedAnchorClash(Provided, Clash, Provider)) {
+        statusBar()->showMessage(
+            tr("%1 already provides %2: citing the existing reference.")
+                .arg(Provider, Clash));
+        Editor->InsertXref(Clash, Section, Form, SelectionStart,
+                           SelectionEnd);
+        return;
+    }
+    // The anchor cited is the one the fetched file carries.
+    QString CiteAnchor = _BibCache.CachedAnchor(Href);
+    if (CiteAnchor.isEmpty()) {
+        CiteAnchor = CanonicalAnchor;
+    }
+    QString Title = _BibCache.CachedTitle(Href);
+    QString ListName;
+    if (!ConfirmExternalReference(CiteAnchor, Href, Title, ListName)) {
+        return;
+    }
+    xmlNodePtr Group = EnsureReferenceList(ListName);
+    if (Group == nullptr) {
+        return;
+    }
+    if (AddReferenceInclude(_Document.RfcNode(), Group, Href) == nullptr) {
+        return;
+    }
+    SetModified(true);
+    RebuildOutline();
+    statusBar()->showMessage(
+        tr("Added the included reference %1.").arg(CiteAnchor));
+    // Bug 428 v2: the rebuild moved the cursor to the start of
+    // the section; put it back before citing.
+    Editor->SetCursorPosition(CursorPosition);
+    Editor->InsertXref(CiteAnchor, Section, Form, SelectionStart,
+                       SelectionEnd);
+}
+
+bool MainWindow::ConfirmExternalReference(const QString& CanonicalAnchor,
+                                          const QString& Href,
+                                          const QString& Title,
+                                          QString& ListName)
+{
+    QDialog Dialog(this);
+    Dialog.setWindowTitle(tr("Add External Reference"));
+    QLabel* AnchorLabel = new QLabel(
+        tr("Reference: %1").arg(CanonicalAnchor), &Dialog);
+    QLabel* AddressLabel = new QLabel(
+        tr("Fetched from: %1").arg(Href), &Dialog);
+    AddressLabel->setWordWrap(true);
+    QLabel* TitleLabel = new QLabel(
+        tr("Title: %1").arg(Title.isEmpty()
+            ? tr("(no title in the fetched entry)") : Title),
+        &Dialog);
+    TitleLabel->setWordWrap(true);
+    QRadioButton* NormativeButton =
+        new QRadioButton(tr("Normative"), &Dialog);
+    QRadioButton* InformativeButton =
+        new QRadioButton(tr("Informative"), &Dialog);
+    InformativeButton->setChecked(true);
+    QHBoxLayout* ListLayout = new QHBoxLayout();
+    ListLayout->addWidget(new QLabel(tr("Add to list:"), &Dialog));
+    ListLayout->addWidget(NormativeButton);
+    ListLayout->addWidget(InformativeButton);
+    ListLayout->addStretch(1);
+    QDialogButtonBox* Buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &Dialog);
+    connect(Buttons, &QDialogButtonBox::accepted, &Dialog,
+            &QDialog::accept);
+    connect(Buttons, &QDialogButtonBox::rejected, &Dialog,
+            &QDialog::reject);
+    QVBoxLayout* Layout = new QVBoxLayout(&Dialog);
+    Layout->addWidget(AnchorLabel);
+    Layout->addWidget(AddressLabel);
+    Layout->addWidget(TitleLabel);
+    Layout->addLayout(ListLayout);
+    Layout->addWidget(Buttons);
+    if (Dialog.exec() != QDialog::Accepted) {
+        return false;
+    }
+    ListName = NormativeButton->isChecked()
+        ? QStringLiteral("Normative") : QStringLiteral("Informative");
+    return true;
+}
+
+bool MainWindow::PickPlaceholderList(QString& ListName)
+{
+    QStringList Lists;
+    Lists.append(QStringLiteral("Normative"));
+    Lists.append(QStringLiteral("Informative"));
+    bool Ok = false;
+    QString Picked = QInputDialog::getItem(
+        this, tr("Add Placeholder Reference"), tr("Add to list:"),
+        Lists, 1, false, &Ok);
+    if (!Ok) {
+        return false;
+    }
+    ListName = Picked;
+    return true;
 }
 
 void MainWindow::OnAddReferenceEntry()
@@ -11265,12 +13162,17 @@ void MainWindow::OnRemoveReferenceInclude()
     if (Group == nullptr) {
         return;
     }
-    QVector<xmlNodePtr> Includes = DocDocument::ReferenceIncludeNodes(Group);
+    // The index is the shared position among all the list's
+    // references (Bug 617), so the node at that position must
+    // be an include: a direct entry there means a stale index.
+    QVector<xmlNodePtr> Items = ReferenceItems(Group);
     if (_ReferenceIncludeIndex < 0 ||
-        _ReferenceIncludeIndex >= Includes.size()) {
+        _ReferenceIncludeIndex >= Items.size() ||
+        !DocDocument::NodeNameEquals(Items[_ReferenceIncludeIndex],
+                                     "include")) {
         return;
     }
-    xmlNodePtr Include = Includes[_ReferenceIncludeIndex];
+    xmlNodePtr Include = Items[_ReferenceIncludeIndex];
     QString Anchor = IncludeAnchor(Include);
     // As with a manual entry, a cited include is not removed:
     // the citations would be left pointing at an anchor that
@@ -11301,14 +13203,20 @@ void MainWindow::OnMoveReferenceEntryUp()
         return;
     }
     // The entries live in the shown list, or in the shown list's
-    // reference group when the entry sits inside one.
+    // reference group when the entry sits inside one. In the
+    // shown list the move considers all the list's references
+    // in their shared order (Bug 617), so an entry swaps with
+    // a neighbouring included reference too; inside a group it
+    // considers only the group's own entries.
     xmlNodePtr Parent = (_ReferenceEntryGroupIndex >= 0)
         ? FindReferenceGroupEntry(_ReferenceGroupPath, _ReferenceEntryGroupIndex)
         : FindReferenceGroup(_ReferenceGroupPath);
     if (Parent == nullptr) {
         return;
     }
-    QVector<xmlNodePtr> Entries = DocDocument::ReferenceEntries(Parent);
+    QVector<xmlNodePtr> Entries = (_ReferenceEntryGroupIndex >= 0)
+        ? DocDocument::ReferenceEntries(Parent)
+        : ReferenceItems(Parent);
     if (_ReferenceEntryIndex >= Entries.size()) {
         return;
     }
@@ -11347,12 +13255,17 @@ void MainWindow::OnReferenceIncludeSectionChanged()
     if (Group == nullptr) {
         return;
     }
-    QVector<xmlNodePtr> Includes = DocDocument::ReferenceIncludeNodes(Group);
+    // The index is the shared position among all the list's
+    // references (Bug 617), so the node at that position must
+    // be an include: a direct entry there means a stale index.
+    QVector<xmlNodePtr> Items = ReferenceItems(Group);
     if (_ReferenceIncludeIndex < 0 ||
-        _ReferenceIncludeIndex >= Includes.size()) {
+        _ReferenceIncludeIndex >= Items.size() ||
+        !DocDocument::NodeNameEquals(Items[_ReferenceIncludeIndex],
+                                     "include")) {
         return;
     }
-    MoveReferenceToSection(Includes[_ReferenceIncludeIndex],
+    MoveReferenceToSection(Items[_ReferenceIncludeIndex],
                            _ReferenceIncludeNormativeRadio->isChecked());
 }
 
@@ -11446,16 +13359,22 @@ void MainWindow::MoveReferenceToSection(xmlNodePtr Item, bool Normative)
         if (IsEntry) {
             _ReferenceGroupPath = TargetPath;
             // The entry is a plain entry in its new list now, not
-            // an entry inside a group.
+            // an entry inside a group. Its shared position is
+            // where it landed in the combined list, not the last
+            // position (Bug 617): AppendReferenceEntry lands
+            // after the last direct entry, ahead of any included
+            // references that follow it, so its position is found
+            // by node, not by counting the list.
             _ReferenceEntryGroupIndex = -1;
-            _ReferenceEntryIndex =
-                DocDocument::ReferenceEntries(Target).size() - 1;
+            _ReferenceEntryIndex = ReferenceItems(Target).indexOf(Item);
             _SelectedKey = QStringLiteral("refentry:") + _ReferenceGroupPath +
                 QStringLiteral(".") + QString::number(_ReferenceEntryIndex);
         } else {
             _ReferenceGroupPath = TargetPath;
-            _ReferenceIncludeIndex =
-                DocDocument::ReferenceIncludeNodes(Target).size() - 1;
+            // The include lands at the end of its new list, so
+            // its shared position is found by node, as the
+            // entry's is above.
+            _ReferenceIncludeIndex = ReferenceItems(Target).indexOf(Item);
             _SelectedKey = QStringLiteral("refinclude:") + _ReferenceGroupPath +
                 QStringLiteral(".") + QString::number(_ReferenceIncludeIndex);
         }
@@ -11470,14 +13389,20 @@ void MainWindow::OnMoveReferenceEntryDown()
         return;
     }
     // The entries live in the shown list, or in the shown list's
-    // reference group when the entry sits inside one.
+    // reference group when the entry sits inside one. In the
+    // shown list the move considers all the list's references
+    // in their shared order (Bug 617), so an entry swaps with
+    // a neighbouring included reference too; inside a group it
+    // considers only the group's own entries.
     xmlNodePtr Parent = (_ReferenceEntryGroupIndex >= 0)
         ? FindReferenceGroupEntry(_ReferenceGroupPath, _ReferenceEntryGroupIndex)
         : FindReferenceGroup(_ReferenceGroupPath);
     if (Parent == nullptr) {
         return;
     }
-    QVector<xmlNodePtr> Entries = DocDocument::ReferenceEntries(Parent);
+    QVector<xmlNodePtr> Entries = (_ReferenceEntryGroupIndex >= 0)
+        ? DocDocument::ReferenceEntries(Parent)
+        : ReferenceItems(Parent);
     if (_ReferenceEntryIndex + 1 >= Entries.size()) {
         return;
     }
@@ -11490,6 +13415,72 @@ void MainWindow::OnMoveReferenceEntryDown()
     RebuildOutline();
 }
 
+/**
+ * @brief Moves the selected included reference up among all its list's references.
+ *
+ * The outline lists direct entries and included references in
+ * one shared order (Bug 617), so an include swaps with
+ * whatever reference sits above it, entry or include. At the
+ * first reference there is nothing above to swap with, so the
+ * button greys out instead (Bug 617); the guard below stays
+ * as defence.
+ */
+void MainWindow::OnMoveReferenceIncludeUp()
+{
+    if (_ReferenceIncludeIndex <= 0) {
+        return;
+    }
+    xmlNodePtr Group = FindReferenceGroup(_ReferenceGroupPath);
+    if (Group == nullptr) {
+        return;
+    }
+    QVector<xmlNodePtr> Items = ReferenceItems(Group);
+    if (_ReferenceIncludeIndex >= Items.size()) {
+        return;
+    }
+    xmlNodePtr Moved = Items[_ReferenceIncludeIndex];
+    xmlUnlinkNode(Moved);
+    xmlAddPrevSibling(Items[_ReferenceIncludeIndex - 1], Moved);
+    --_ReferenceIncludeIndex;
+    _SelectedKey = QStringLiteral("refinclude:") + _ReferenceGroupPath +
+        QStringLiteral(".") + QString::number(_ReferenceIncludeIndex);
+    SetModified(true);
+    RebuildOutline();
+}
+
+/**
+ * @brief Moves the selected included reference down among all its list's references.
+ *
+ * The outline lists direct entries and included references in
+ * one shared order (Bug 617), so an include swaps with
+ * whatever reference sits below it, entry or include. At the
+ * last reference there is nothing below to swap with, so the
+ * button greys out instead (Bug 617); the guard below stays
+ * as defence.
+ */
+void MainWindow::OnMoveReferenceIncludeDown()
+{
+    if (_ReferenceIncludeIndex < 0) {
+        return;
+    }
+    xmlNodePtr Group = FindReferenceGroup(_ReferenceGroupPath);
+    if (Group == nullptr) {
+        return;
+    }
+    QVector<xmlNodePtr> Items = ReferenceItems(Group);
+    if (_ReferenceIncludeIndex + 1 >= Items.size()) {
+        return;
+    }
+    xmlNodePtr Moved = Items[_ReferenceIncludeIndex];
+    xmlUnlinkNode(Moved);
+    xmlAddNextSibling(Items[_ReferenceIncludeIndex + 1], Moved);
+    ++_ReferenceIncludeIndex;
+    _SelectedKey = QStringLiteral("refinclude:") + _ReferenceGroupPath +
+        QStringLiteral(".") + QString::number(_ReferenceIncludeIndex);
+    SetModified(true);
+    RebuildOutline();
+}
+
 void MainWindow::OnReferenceEntryEdited()
 {
     xmlNodePtr Entry = ShownReferenceEntry();
@@ -11498,6 +13489,29 @@ void MainWindow::OnReferenceEntryEdited()
     }
     QString OldAnchor = DocDocument::NodeAttribute(Entry, "anchor");
     QString NewAnchor = _ReferenceAnchorEdit->text();
+    if (OldAnchor.trimmed() != NewAnchor.trimmed() &&
+        !NewAnchor.trimmed().isEmpty()) {
+        // The anchor names the reference, and it must be unique:
+        // two references with the same anchor cannot save. Refuse
+        // a duplicate before anything is written, so the document
+        // stays saveable and no cross-reference is renamed (Bug 604).
+        // This is the same check the Add Entry flow uses, so a manual
+        // entry and an included reference both count. It runs before
+        // the new anchor is written: the entry being edited still
+        // provides its old anchor, so it cannot clash with itself.
+        QString Clash;
+        QString Provider;
+        if (FindProvidedAnchorClash(QStringList(NewAnchor.trimmed()),
+                                    Clash, Provider)) {
+            // setText does not emit textEdited, so restoring the
+            // old anchor here does not re-enter this function.
+            _ReferenceAnchorEdit->setText(OldAnchor);
+            QMessageBox::warning(this, tr("Edit Reference"),
+                tr("Cannot change the anchor: %1 already provides %2.")
+                    .arg(Provider, Clash));
+            return;
+        }
+    }
     DocDocument::SetNodeAttribute(Entry, "anchor", _ReferenceAnchorEdit->text());
     if (!OldAnchor.trimmed().isEmpty() && !NewAnchor.trimmed().isEmpty() &&
         OldAnchor.trimmed() != NewAnchor.trimmed()) {
@@ -11601,10 +13615,14 @@ void MainWindow::OnReferenceMoveToGroupChanged()
     AppendReferenceEntry(TargetGroup, Entry);
     _ReferenceGroupPath = Target;
     // The entry is a plain entry in its new list now, not an
-    // entry inside a group.
+    // entry inside a group. Its shared position is where it
+    // landed in the combined list, not the last position (Bug
+    // 617): AppendReferenceEntry lands after the last direct
+    // entry, ahead of any included references that follow it,
+    // so its position is found by node, not by counting the
+    // list.
     _ReferenceEntryGroupIndex = -1;
-    _ReferenceEntryIndex =
-        DocDocument::ReferenceEntries(TargetGroup).size() - 1;
+    _ReferenceEntryIndex = ReferenceItems(TargetGroup).indexOf(Entry);
     _SelectedKey = QStringLiteral("refentry:") + _ReferenceGroupPath +
         QStringLiteral(".") + QString::number(_ReferenceEntryIndex);
     SetModified(true);
@@ -11835,6 +13853,10 @@ void MainWindow::FillSectionForm()
         DocDocument::NodeAttribute(Section, "xml:base"));
     _SectionXmlLangEdit->setText(
         DocDocument::NodeAttribute(Section, "xml:lang"));
+    // Bug 447: the editor shows this section, so the full
+    // document view folds its live body in here.
+    _SectionBodyEdit->SetBodyParent(TextEditor::BodyParentKind::Section,
+                                    _SectionPath);
     _SectionBodyEdit->SetBodyNodes(DocDocument::BodyNodes(Section));
     // Bug 528 fix: the body editor now holds this document's
     // section, so its syncs may write back.
@@ -11946,9 +13968,353 @@ QTreeWidgetItem* MainWindow::FindItemByKey(QTreeWidgetItem* Parent, const QStrin
     return nullptr;
 }
 
+/**
+ * @brief Appends one list of sections, with their children, to a path list (Bug 592).
+ * @param Sections The sibling sections, borrowed.
+ * @param Prefix The path prefix for this list: "" for middle, "back:" for back.
+ * @param Paths The paths, appended in document order.
+ */
+static void AppendSectionPaths(const QVector<xmlNodePtr>& Sections,
+                               const QString& Prefix, QStringList& Paths)
+{
+    for (int i = 0; i < Sections.size(); ++i) {
+        QString Path = Prefix + QString::number(i);
+        Paths.append(Path);
+        AppendSectionPaths(DocDocument::ChildSectionNodes(Sections[i]),
+                           Path + QStringLiteral("."), Paths);
+    }
+}
+
+QTreeWidgetItem* MainWindow::FindFirstSectionItem(QTreeWidgetItem* Parent) const
+{
+    int Count = (Parent == nullptr) ? _Outline->topLevelItemCount()
+                                    : Parent->childCount();
+    for (int i = 0; i < Count; ++i) {
+        QTreeWidgetItem* Child = (Parent == nullptr)
+            ? _Outline->topLevelItem(i) : Parent->child(i);
+        if (Child->data(0, Qt::UserRole).toInt() == KindSection) {
+            return Child;
+        }
+        QTreeWidgetItem* Found = FindFirstSectionItem(Child);
+        if (Found != nullptr) {
+            return Found;
+        }
+    }
+    return nullptr;
+}
+
+QStringList MainWindow::FindSectionPaths() const
+{
+    QStringList Paths;
+    AppendSectionPaths(_Document.TopSectionNodes(), QString(), Paths);
+    AppendSectionPaths(_Document.BackSectionNodes(),
+                       QStringLiteral("back:"), Paths);
+    return Paths;
+}
+
+bool MainWindow::FindSectionContains(const QString& Path,
+                                    const QString& Term) const
+{
+    xmlNodePtr Section = _Document.FindSectionNode(Path);
+    if (Section == nullptr) {
+        return false;
+    }
+    return _Document.SectionBodyText(Section).contains(
+        Term, Qt::CaseInsensitive);
+}
+
+bool MainWindow::JumpToSection(const QString& Path)
+{
+    QTreeWidgetItem* Item = FindItemByKey(
+        nullptr, QStringLiteral("section:") + Path);
+    if (Item == nullptr) {
+        return false;
+    }
+    _Outline->setCurrentItem(Item);
+    return _Details->currentIndex() == DetailSection &&
+        _SectionPath == Path;
+}
+
+bool MainWindow::FindFromCursor(const QString& Term, bool Forward)
+{
+    return Forward ? _SectionBodyEdit->FindNext(Term)
+                   : _SectionBodyEdit->FindPrevious(Term);
+}
+
+int MainWindow::FindSearchOrigin(bool Forward) const
+{
+    int Start = -1;
+    int End = -1;
+    _SectionBodyEdit->SelectedRange(Start, End);
+    if (Start < 0) {
+        return _SectionBodyEdit->CursorPosition();
+    }
+    return Forward ? End : Start;
+}
+
+MainWindow::FindResult MainWindow::FindInCurrentSection(const QString& Term,
+                                                        bool Forward)
+{
+    int StartPos = _SectionBodyEdit->CursorPosition();
+    int SearchFrom = FindSearchOrigin(Forward);
+    if (FindFromCursor(Term, Forward)) {
+        return FindFound;
+    }
+    // Wrap: search from the far end, but only as far as where
+    // this search started. A match at or past the start was
+    // already tried above, so it is not a wrap match: the
+    // cursor goes back where it was and nothing was found.
+    if (Forward) {
+        if (!_SectionBodyEdit->FindFirst(Term)) {
+            // FindFirst moved the cursor to the start; put it back.
+            _SectionBodyEdit->RestoreSelection(StartPos, StartPos);
+            return FindNotFound;
+        }
+        int MatchStart = -1;
+        int MatchEnd = -1;
+        _SectionBodyEdit->SelectedRange(MatchStart, MatchEnd);
+        if (MatchStart < 0 || MatchStart >= SearchFrom) {
+            _SectionBodyEdit->RestoreSelection(StartPos, StartPos);
+            return FindNotFound;
+        }
+        return FindWrapped;
+    }
+    if (!_SectionBodyEdit->FindLast(Term)) {
+        // FindLast moved the cursor to the end; put it back.
+        _SectionBodyEdit->RestoreSelection(StartPos, StartPos);
+        return FindNotFound;
+    }
+    int MatchStart = -1;
+    int MatchEnd = -1;
+    _SectionBodyEdit->SelectedRange(MatchStart, MatchEnd);
+    if (MatchEnd <= SearchFrom) {
+        _SectionBodyEdit->RestoreSelection(StartPos, StartPos);
+        return FindNotFound;
+    }
+    return FindWrapped;
+}
+
+MainWindow::FindResult MainWindow::FindInDocument(const QString& Term,
+                                                  bool Forward)
+{
+    QString StartPath = _SectionPath;
+    int StartPos = _SectionBodyEdit->CursorPosition();
+    int SearchFrom = FindSearchOrigin(Forward);
+    if (FindFromCursor(Term, Forward)) {
+        return FindFound;
+    }
+    QStringList Paths = FindSectionPaths();
+    int StartIndex = Paths.indexOf(StartPath);
+    // The sections after the current one, in document order.
+    // A match there loads that section and selects its first
+    // match going forward, its last going backward. The model
+    // text decides which section holds a match, so sections
+    // are never loaded just to look: only the section with the
+    // match is shown.
+    if (Forward) {
+        for (int i = StartIndex + 1; i < Paths.size(); ++i) {
+            if (!FindSectionContains(Paths[i], Term)) {
+                continue;
+            }
+            if (!JumpToSection(Paths[i])) {
+                return FindNotFound;
+            }
+            if (_SectionBodyEdit->FindFirst(Term)) {
+                return FindFound;
+            }
+        }
+        // Wrap: the sections before the current one.
+        for (int i = 0; i < StartIndex; ++i) {
+            if (!FindSectionContains(Paths[i], Term)) {
+                continue;
+            }
+            if (!JumpToSection(Paths[i])) {
+                return FindNotFound;
+            }
+            if (_SectionBodyEdit->FindFirst(Term)) {
+                return FindWrapped;
+            }
+        }
+    } else {
+        for (int i = StartIndex - 1; i >= 0; --i) {
+            if (!FindSectionContains(Paths[i], Term)) {
+                continue;
+            }
+            if (!JumpToSection(Paths[i])) {
+                return FindNotFound;
+            }
+            if (_SectionBodyEdit->FindLast(Term)) {
+                return FindFound;
+            }
+        }
+        // Wrap: the sections after the current one.
+        for (int i = Paths.size() - 1; i > StartIndex; --i) {
+            if (!FindSectionContains(Paths[i], Term)) {
+                continue;
+            }
+            if (!JumpToSection(Paths[i])) {
+                return FindNotFound;
+            }
+            if (_SectionBodyEdit->FindLast(Term)) {
+                return FindWrapped;
+            }
+        }
+    }
+    // Wrap inside the starting section, from the far end back
+    // to where the search began. Only the starting section is
+    // still shown here: a jump above that found nothing leaves
+    // through the restore below, so this step never searches
+    // a section the search has already left.
+    if (_SectionPath == StartPath) {
+        if (Forward) {
+            if (_SectionBodyEdit->FindFirst(Term)) {
+                int MatchStart = -1;
+                int MatchEnd = -1;
+                _SectionBodyEdit->SelectedRange(MatchStart, MatchEnd);
+                if (MatchStart >= 0 && MatchStart < SearchFrom) {
+                    return FindWrapped;
+                }
+            }
+        } else if (_SectionBodyEdit->FindLast(Term)) {
+            int MatchStart = -1;
+            int MatchEnd = -1;
+            _SectionBodyEdit->SelectedRange(MatchStart, MatchEnd);
+            if (MatchEnd > SearchFrom) {
+                return FindWrapped;
+            }
+        }
+    }
+    // Nothing matched anywhere: put the user back where the
+    // search started, with the cursor where it was, so a failed
+    // search never strands them in another section.
+    if (_SectionPath != StartPath) {
+        JumpToSection(StartPath);
+    }
+    _SectionBodyEdit->RestoreSelection(StartPos, StartPos);
+    return FindNotFound;
+}
+
+void MainWindow::ShowFindBar()
+{
+    _FindBar->show();
+    QString Selected = _SectionBodyEdit->SelectedText();
+    if (!Selected.isEmpty()) {
+        // The box holds one line: a selection spanning
+        // paragraphs offers only its first line. Selected text
+        // separates paragraphs with U+2029.
+        _FindEdit->setText(Selected.split(
+            QRegularExpression(QStringLiteral("[\\n\\u2029]"))).first());
+    }
+    _FindEdit->selectAll();
+    _FindEdit->setFocus();
+    OnFindTextChanged(_FindEdit->text());
+}
+
+void MainWindow::OnFind()
+{
+    if (_Details->currentIndex() != DetailSection) {
+        // Move to the section page first: the Find bar lives
+        // there, and a match must be shown in the section body
+        // editor. The section at _SectionPath is kept when one
+        // is set; otherwise the first section in the outline.
+        QTreeWidgetItem* Target = nullptr;
+        if (!_SectionPath.isEmpty()) {
+            Target = FindItemByKey(
+                nullptr,
+                QStringLiteral("section:") + _SectionPath);
+        }
+        if (Target == nullptr) {
+            Target = FindFirstSectionItem(nullptr);
+        }
+        if (Target != nullptr) {
+            _Outline->setCurrentItem(Target);
+        }
+        if (_Details->currentIndex() != DetailSection) {
+            // The switch was refused: ApplyPendingXmlEdits
+            // failed on a parse error, so the bar has no
+            // section page to sit on and stays hidden.
+            return;
+        }
+    }
+    ShowFindBar();
+}
+
+void MainWindow::OnFindNext()
+{
+    QString Term = _FindEdit->text();
+    if (Term.isEmpty()) {
+        return;
+    }
+    FindResult Result = _FindEntireCheck->isChecked()
+        ? FindInDocument(Term, true) : FindInCurrentSection(Term, true);
+    if (Result == FindNotFound) {
+        _FindStatusLabel->setText(tr("Not found"));
+    } else if (Result == FindWrapped) {
+        _FindStatusLabel->setText(tr("Wrapped to start"));
+    } else {
+        _FindStatusLabel->clear();
+    }
+}
+
+void MainWindow::OnFindPrevious()
+{
+    QString Term = _FindEdit->text();
+    if (Term.isEmpty()) {
+        return;
+    }
+    FindResult Result = _FindEntireCheck->isChecked()
+        ? FindInDocument(Term, false) : FindInCurrentSection(Term, false);
+    if (Result == FindNotFound) {
+        _FindStatusLabel->setText(tr("Not found"));
+    } else if (Result == FindWrapped) {
+        _FindStatusLabel->setText(tr("Wrapped to end"));
+    } else {
+        _FindStatusLabel->clear();
+    }
+}
+
+void MainWindow::OnFindReturnPressed()
+{
+    if (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier) {
+        OnFindPrevious();
+    } else {
+        OnFindNext();
+    }
+}
+
+void MainWindow::OnFindTextChanged(const QString& Text)
+{
+    bool HasText = !Text.isEmpty();
+    _FindPreviousButton->setEnabled(HasText);
+    _FindNextButton->setEnabled(HasText);
+    _FindStatusLabel->clear();
+}
+
+void MainWindow::OnFindEntireToggled(bool)
+{
+    _FindStatusLabel->clear();
+}
+
+void MainWindow::OnFindClose()
+{
+    _FindBar->hide();
+    _SectionBodyEdit->FocusTextEdit();
+}
+
 void MainWindow::SetModified(bool Modified)
 {
     _Modified = Modified;
+    // Bug 436: Save follows the modified flag, in the menu and
+    // on the formats page alike. It is enabled right after
+    // marking a draft published, so the marker can be saved,
+    // and disabled once saved or when a published draft is
+    // loaded unmodified, since there is nothing to save.
+    if (_SaveAction != nullptr) {
+        _SaveAction->setEnabled(Modified);
+    }
+    if (_BottomSaveButton != nullptr) {
+        _BottomSaveButton->setEnabled(Modified);
+    }
     UpdateWindowTitle();
 }
 
@@ -11961,6 +14327,11 @@ void MainWindow::UpdateWindowTitle()
     }
     if (_Modified) {
         Title += QStringLiteral(" *");
+    }
+    // Bug 436: the published state is part of the title, so it
+    // stays visible after any status-bar message scrolls past.
+    if (_PublishedReadOnly) {
+        Title += tr(" (published, read-only)");
     }
     setWindowTitle(Title);
 }
@@ -12162,6 +14533,157 @@ QString MainWindow::Xml2rfcPath() const
     QSettings Settings;
     return Settings.value(QStringLiteral("xml2rfc/path"),
                           QStringLiteral("xml2rfc")).toString();
+}
+
+// How long one xml2rfc --version probe may run (Bug 436).
+// The probe is a single fast invocation; the timeout bounds
+// the wait when the configured program hangs or is slow, so
+// marking a draft published never blocks the UI indefinitely.
+// A failed start returns at once, so the worst case is two
+// timeouts back to back (start, then finish).
+static const int Xml2rfcVersionTimeoutMs = 3000;
+
+QString MainWindow::Xml2rfcVersion()
+{
+    if (_Xml2rfcVersionKnown) {
+        return _Xml2rfcVersion;
+    }
+    _Xml2rfcVersionKnown = true;
+    _Xml2rfcVersion = QStringLiteral("unknown");
+    QProcess Process;
+    Process.start(Xml2rfcPath(), QStringList() << QStringLiteral("--version"));
+    if (!Process.waitForStarted(Xml2rfcVersionTimeoutMs)) {
+        return _Xml2rfcVersion;
+    }
+    if (!Process.waitForFinished(Xml2rfcVersionTimeoutMs)) {
+        Process.kill();
+        Process.waitForFinished(Xml2rfcVersionTimeoutMs);
+        return _Xml2rfcVersion;
+    }
+    // --version writes to standard output; standard error is
+    // read only when there is no output, so a warning on
+    // stderr cannot hide the version.
+    QString Output =
+        QString::fromUtf8(Process.readAllStandardOutput()).trimmed();
+    if (Output.isEmpty()) {
+        Output = QString::fromUtf8(Process.readAllStandardError()).trimmed();
+    }
+    // xml2rfc --version prints "xml2rfc 3.27.0": the first
+    // dotted number in the output is the version. Anything
+    // else is unparseable, and the field stays "unknown"
+    // rather than guessing.
+    static const QRegularExpression VersionPattern(
+        QStringLiteral("(\\d+\\.\\d+(?:\\.\\d+)?)"));
+    QRegularExpressionMatch Match = VersionPattern.match(Output);
+    if (Match.hasMatch()) {
+        _Xml2rfcVersion = Match.captured(1);
+    }
+    return _Xml2rfcVersion;
+}
+
+bool MainWindow::IsInTextEditor(QWidget* Widget) const
+{
+    for (QWidget* At = Widget; At != nullptr; At = At->parentWidget()) {
+        if (At == _SectionBodyEdit || At == _AbstractEdit ||
+            At == _BoilerplateEdit || At == _SettingsNoteEdit) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MainWindow::ApplyPublishedReadOnly(bool Published)
+{
+    _PublishedReadOnly = Published;
+    // The marker action is offered only while a document is
+    // loaded and carries no marker yet. Generate SVG writes
+    // new versions into the figures, so it is off while locked.
+    if (_MarkPublishedAction != nullptr) {
+        _MarkPublishedAction->setEnabled(_DocumentLoaded && !Published);
+    }
+    if (_GenerateSvgAction != nullptr) {
+        _GenerateSvgAction->setEnabled(!Published);
+    }
+    // The text editors own their internals: the Text tab goes
+    // read-only, the list and Blocks buttons and the XML
+    // Edit XML box lock, and the figure version picker stays
+    // live for viewing.
+    if (_SectionBodyEdit != nullptr) {
+        _SectionBodyEdit->SetReadOnly(Published);
+    }
+    if (_AbstractEdit != nullptr) {
+        _AbstractEdit->SetReadOnly(Published);
+    }
+    if (_BoilerplateEdit != nullptr) {
+        _BoilerplateEdit->SetReadOnly(Published);
+    }
+    if (_SettingsNoteEdit != nullptr) {
+        _SettingsNoteEdit->SetReadOnly(Published);
+    }
+    // The lock walks the central widget: every editing control
+    // in the details pages and the outline panel is locked, and
+    // the viewing controls stay live. Line edits and plain-text
+    // edits take read-only, so their text stays readable;
+    // buttons, combos, checks, radios, and spins take disabled.
+    // Tables and lists stay enabled: they are display-only
+    // (NoEditTriggers) and their editing goes through the
+    // buttons the walk disables. The outline stays enabled for
+    // selection; its editing menu locks itself in
+    // OnOutlineContextMenu. The text editors are not walked:
+    // TextEditor::SetReadOnly owns their internals.
+    QWidget* Central = centralWidget();
+    if (Central != nullptr) {
+        // Viewing controls the walk must not touch: the Find
+        // bar (searching is viewing), the output-format choices
+        // and the View buttons, the Run xml2rfc button, and the
+        // formats page Save button, which follows the modified
+        // flag with the menu Save (see SetModified). The six
+        // title/name/annotation previews are read-only by
+        // design (their Edit buttons open the inline editor),
+        // so the walk must not unlock them either: they are
+        // skipped in both directions, and their Edit buttons
+        // are the controls the walk disables.
+        const QList<QWidget*> Untouched = {
+            _FindEdit, _FindEntireCheck, _FindPreviousButton,
+            _FindNextButton, _TextFormatCheck, _PdfFormatCheck,
+            _HtmlFormatCheck, _TextViewButton, _PdfViewButton,
+            _HtmlViewButton, _RunXml2rfcButton, _BottomSaveButton,
+            _SectionTitleEdit, _ReferenceGroupNameEdit,
+            _ReferenceAnnotationEdit, _ReferenceRefContentEdit,
+            _BoilerplateTitleEdit, _SettingsNoteNameEdit
+        };
+        for (QWidget* Widget : Central->findChildren<QWidget*>()) {
+            if (Widget == _Outline || Untouched.contains(Widget) ||
+                IsInTextEditor(Widget)) {
+                continue;
+            }
+            if (QLineEdit* Edit = qobject_cast<QLineEdit*>(Widget)) {
+                Edit->setReadOnly(Published);
+            } else if (QPlainTextEdit* Plain =
+                           qobject_cast<QPlainTextEdit*>(Widget)) {
+                Plain->setReadOnly(Published);
+            } else if (QTextEdit* Text = qobject_cast<QTextEdit*>(Widget)) {
+                Text->setReadOnly(Published);
+            } else if (QComboBox* Combo =
+                           qobject_cast<QComboBox*>(Widget)) {
+                Combo->setEnabled(!Published);
+            } else if (QCheckBox* Check = qobject_cast<QCheckBox*>(Widget)) {
+                Check->setEnabled(!Published);
+            } else if (QRadioButton* Radio =
+                           qobject_cast<QRadioButton*>(Widget)) {
+                Radio->setEnabled(!Published);
+            } else if (QPushButton* Button =
+                           qobject_cast<QPushButton*>(Widget)) {
+                Button->setEnabled(!Published);
+            } else if (QToolButton* Tool =
+                           qobject_cast<QToolButton*>(Widget)) {
+                Tool->setEnabled(!Published);
+            } else if (QSpinBox* Spin = qobject_cast<QSpinBox*>(Widget)) {
+                Spin->setEnabled(!Published);
+            }
+        }
+    }
+    UpdateWindowTitle();
 }
 
 void MainWindow::AppendRunLog(const QString& Text)

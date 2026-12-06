@@ -107,6 +107,24 @@ public:
      */
     static void AddRecentFile(const QString& Path);
 
+    /**
+     * @brief True when the family has the style variations the
+     *        application needs: bold, italic, and bold-italic
+     *        (Bug 451, Doug 2026-12-05).
+     *
+     * The application uses bold and italic in the UI and in the
+     * text pane (strong, emphasis, headings), including bold
+     * with italic together, so a family without those variants
+     * would break the display. A style counts as the family's
+     * italic variation when QFontDatabase calls it italic or
+     * when its name is oblique: Qt answers italic() false for
+     * an oblique face, yet renders italic requests with it.
+     * @param Family The font family name to check.
+     * @return True when the family offers bold, italic, and
+     *         bold-italic faces.
+     */
+    static bool FontFamilyHasRequiredStyles(const QString& Family);
+
 protected:
     /**
      * @brief Prompts to save when the document was modified.
@@ -284,17 +302,19 @@ private slots:
      * @brief Carries out a References-menu request from a text editor.
      *
      * A new reference makes the entry in the named list (an
-     * xi:include for an RFC number, a placeholder entry otherwise)
-     * and cites it; an internal reference gives the picked target
-     * an anchor when it has none, then cites it; an internal
-     * section reference does the same, then asks which form the
-     * cross-reference takes. The editor that asked gets the
-     * cross-reference marker.
+     * xi:include for an RFC or draft number, a placeholder entry
+     * otherwise) and cites it; an internal reference gives the
+     * picked target an anchor when it has none, then cites it; an
+     * internal section reference does the same, then asks which
+     * form the cross-reference takes; a cite-by-anchor request
+     * goes through HandleCiteExternalByAnchor. The editor that
+     * asked gets the cross-reference marker.
      * @param Editor The text editor that asked, borrowed.
      * @param Action NewReferenceAction, InternalReferenceAction,
-     *        or InternalSectionXrefAction.
+     *        InternalSectionXrefAction, or CiteExternalByAnchorAction.
      * @param Target The internal target element, for the internal actions.
-     * @param Anchor The reference anchor, for NewReferenceAction.
+     * @param Anchor The reference anchor, for NewReferenceAction and
+     *        CiteExternalByAnchorAction.
      * @param ListName The nested list name, for NewReferenceAction.
      */
     void HandleMakeReference(TextEditor* Editor, int Action,
@@ -351,6 +371,18 @@ private slots:
     void ReloadEditorFromModel(TextEditor* Editor);
 
     /**
+     * @brief The text editor on the shown details page, if any (Bug 449).
+     *
+     * The section page shows the section body editor, the
+     * abstract page the abstract editor, the boilerplate page
+     * the boilerplate editor, and the document settings page
+     * the settings note editor. Any other page shows no text
+     * editor.
+     * @return The visible text editor, or nullptr.
+     */
+    TextEditor* VisibleTextEditor() const;
+
+    /**
      * @brief Finishes adding a new RFC reference, once its file is fetched.
      *
      * The fetch runs first so the anchors the file provides are
@@ -365,12 +397,123 @@ private slots:
      * @param Section The section number, for a section form.
      * @param SelectionStart The start of the highlighted range, or -1.
      * @param SelectionEnd The end of the highlighted range, or -1.
+     * @param CursorPosition The cursor position when the reference
+     *        was asked for; the citation lands there.
      */
     void FinishNewReference(TextEditor* Editor, xmlNodePtr Group,
                             const QString& Wanted, const QString& Href,
                             TextEditor::XrefForm Form,
                             const QString& Section,
-                            int SelectionStart, int SelectionEnd);
+                            int SelectionStart, int SelectionEnd,
+                            int CursorPosition);
+
+    /**
+     * @brief Cites an external reference named by its anchor (Bug 428).
+     *
+     * The Reference menu's "Cite a reference by anchor..." action:
+     * an anchor the document already provides is cited directly,
+     * with no lookup; a missing RFC or Internet-Draft anchor starts
+     * the external lookup (StartExternalReferenceLookup); an anchor
+     * that is neither is offered a placeholder entry instead.
+     * The cross-reference form is asked up front, so the same form
+     * is used whether the reference is already there, looked up,
+     * or a placeholder.
+     * @param Editor The text editor that asked, borrowed.
+     * @param Anchor The reference anchor, as typed.
+     * @param SelectionStart The start of the highlighted range, or -1.
+     * @param SelectionEnd The end of the highlighted range, or -1.
+     * @param CursorPosition The cursor position when the reference
+     *        was asked for; the citation lands there.
+     */
+    void HandleCiteExternalByAnchor(TextEditor* Editor,
+                                    const QString& Anchor,
+                                    int SelectionStart, int SelectionEnd,
+                                    int CursorPosition);
+
+    /**
+     * @brief Fetches a missing external reference, then finishes it (Bug 428).
+     *
+     * Starts the bibliography fetch for Href (EnsureCached) and
+     * finishes on FetchFinished through
+     * FinishExternalReferenceLookup. The fetch runs first so the
+     * entry's title is known before anything is added.
+     * @param Editor The text editor that asked, borrowed.
+     * @param CanonicalAnchor The anchor the fetched file carries
+     *        (RFC2119, or I-D.ietf-foo for a draft).
+     * @param Href The bibliography address to fetch.
+     * @param Form Which form the cross-reference takes.
+     * @param Section The section number, for a section form.
+     * @param SelectionStart The start of the highlighted range, or -1.
+     * @param SelectionEnd The end of the highlighted range, or -1.
+     * @param CursorPosition The cursor position when the lookup was
+     *        invoked; the citation lands there.
+     */
+    void StartExternalReferenceLookup(TextEditor* Editor,
+                                      const QString& CanonicalAnchor,
+                                      const QString& Href,
+                                      TextEditor::XrefForm Form,
+                                      const QString& Section,
+                                      int SelectionStart, int SelectionEnd,
+                                      int CursorPosition);
+
+    /**
+     * @brief Finishes an external reference lookup, once its file is fetched (Bug 428).
+     *
+     * On a successful fetch the author confirms the entry (anchor,
+     * address, fetched title, and Normative/Informative list) and
+     * only then is the xi:include added and the reference cited.
+     * On a failed fetch no include is added: the author is shown
+     * the failure and offered a placeholder entry instead.
+     * A clash (the anchor is already provided) cites the existing
+     * reference instead of adding a second copy.
+     * @param Editor The text editor that asked, borrowed.
+     * @param CanonicalAnchor The anchor the fetched file carries.
+     * @param Href The bibliography address that was fetched.
+     * @param Form Which form the cross-reference takes.
+     * @param Section The section number, for a section form.
+     * @param SelectionStart The start of the highlighted range, or -1.
+     * @param SelectionEnd The end of the highlighted range, or -1.
+     * @param CursorPosition The cursor position when the lookup was
+     *        invoked; the citation lands there.
+     */
+    void FinishExternalReferenceLookup(TextEditor* Editor,
+                                       const QString& CanonicalAnchor,
+                                       const QString& Href,
+                                       TextEditor::XrefForm Form,
+                                       const QString& Section,
+                                       int SelectionStart, int SelectionEnd,
+                                       int CursorPosition);
+
+    /**
+     * @brief Asks the author to confirm adding a fetched external reference (Bug 428).
+     *
+     * Shows the anchor, the address that was fetched, and the
+     * fetched entry's title, with Normative/Informative radios
+     * (Informative checked, matching the Bibliography dialog).
+     * @param CanonicalAnchor The anchor the fetched file carries.
+     * @param Href The bibliography address that was fetched.
+     * @param Title The fetched entry's title.
+     * @param ListName Set to the picked list ("Normative" or
+     *        "Informative") when the author confirms.
+     * @return True when the author confirmed, false on cancel.
+     */
+    bool ConfirmExternalReference(const QString& CanonicalAnchor,
+                                  const QString& Href,
+                                  const QString& Title,
+                                  QString& ListName);
+
+    /**
+     * @brief Asks which reference list a placeholder entry goes in (Bug 428).
+     *
+     * The Normative/Informative choice, Informative first-picked
+     * to match the other reference flows. Used when a lookup fails
+     * or the anchor cannot be looked up, so the placeholder lands
+     * in a list the author chose, never a silent default.
+     * @param ListName Set to the picked list ("Normative" or
+     *        "Informative").
+     * @return True when the author picked a list, false on cancel.
+     */
+    bool PickPlaceholderList(QString& ListName);
 
     /**
      * @brief The anchors the document's references provide, and what provides each.
@@ -438,6 +581,16 @@ private slots:
      * @brief Moves the shown reference entry down among its list's entries.
      */
     void OnMoveReferenceEntryDown();
+
+    /**
+     * @brief Moves the selected included reference up among its list's included references.
+     */
+    void OnMoveReferenceIncludeUp();
+
+    /**
+     * @brief Moves the selected included reference down among its list's included references.
+     */
+    void OnMoveReferenceIncludeDown();
 
     /**
      * @brief Removes the shown reference group and its entries,
@@ -586,6 +739,24 @@ private slots:
     void OnSaveAs();
 
     /**
+     * @brief Generates an SVG version for every figure holding
+     *        ASCII art, in one run (Bug 419).
+     */
+    void OnGenerateSvgForAllFigures();
+
+    /**
+     * @brief Marks the draft as published and locks it read-only (Bug 436).
+     *
+     * Asks first, then writes the published marker into the
+     * document (all authors and editors, the date and time,
+     * and the InternetDraftsEditor and xml2rfc versions), marks
+     * the document modified, and locks the UI. The marker is
+     * saved only when the draft is saved; until then Save stays
+     * enabled so it can be persisted.
+     */
+    void OnMarkAsPublished();
+
+    /**
      * @brief Saves if needed, then runs xml2rfc on the saved file.
      */
     void OnRunXml2rfc();
@@ -621,9 +792,12 @@ private slots:
     void OnValidate();
 
     /**
-     * @brief Asks for the xml2rfc program path and remembers it.
+     * @brief Shows the Preferences dialog: the application
+     *        settings (the xml2rfc program path, the author
+     *        information, and the application font).
+     *        Bug 451.
      */
-    void OnSetXml2rfcPath();
+    void OnPreferences();
 
     /**
      * @brief Shows the Bibliography dialog: the cache folder and entries.
@@ -714,6 +888,56 @@ private slots:
     void OnAbout();
 
     /**
+     * @brief Shows the Find bar on the section page (Bug 592).
+     *
+     * From another page the section at _SectionPath is shown
+     * first, or the first section in the outline when none is
+     * set; when that switch is refused the bar stays hidden.
+     */
+    void OnFind();
+
+    /**
+     * @brief Finds the next match for the Find bar's text (Bug 592).
+     */
+    void OnFindNext();
+
+    /**
+     * @brief Finds the previous match for the Find bar's text (Bug 592).
+     */
+    void OnFindPrevious();
+
+    /**
+     * @brief Runs the Find bar's Return key: Next, or Previous
+     *        with Shift held (Bug 592).
+     */
+    void OnFindReturnPressed();
+
+    /**
+     * @brief Enables the Find buttons when the search box holds
+     *        text, and clears a stale status message (Bug 592).
+     * @param Text The search box text.
+     */
+    void OnFindTextChanged(const QString& Text);
+
+    /**
+     * @brief Clears the status when the Entire document box
+     *        changes (Bug 592).
+     *
+     * Toggling restarts the search from the current cursor
+     * position, and every search already starts there, so
+     * nothing moves; the old status no longer describes the
+     * next search, so it goes.
+     * @param Checked True when the whole document is searched.
+     */
+    void OnFindEntireToggled(bool Checked);
+
+    /**
+     * @brief Hides the Find bar and returns focus to the section
+     *        body (Bug 592).
+     */
+    void OnFindClose();
+
+    /**
      * @brief Opens the GitHub issues page in the default browser.
      */
     void OnFeedback();
@@ -764,6 +988,18 @@ private slots:
      * @brief Reports a failure to start xml2rfc in the run log.
      */
     void OnRunFailed(QProcess::ProcessError Error);
+
+    /**
+     * @brief Starts the next xml2rfc run in the queue, or finishes the set.
+     *
+     * xml2rfc runs once per selected format (Bug 419, Doug
+     * 2026-12-04). Each call takes the next format from
+     * _RunQueue, logs its own "Running: ..." line, and starts
+     * it; when the queue is empty it re-enables the Close
+     * button, refreshes the View buttons, and reports the
+     * set's overall result in the status bar.
+     */
+    void StartNextRun();
 
     /**
      * @brief Writes the edited title into the document.
@@ -1087,6 +1323,12 @@ private slots:
     void OnSectionBodyEdited();
 
     /**
+     * @brief Shows a message from a text editor on the status bar.
+     * @param Message The message to show.
+     */
+    void OnStatusMessageRequested(const QString& Message);
+
+    /**
      * @brief Follows a reference the user Ctrl+clicked (Bug 529).
      *
      * An internal reference (xref, relref) navigates the editor
@@ -1392,6 +1634,17 @@ private:
     xmlNodePtr FindReferenceEntry(const QString& Group, int Entry);
 
     /**
+     * @brief Finds the top-level reference at a list path and shared position.
+     * @param Group The list path, such as "0" or "0.1".
+     * @param Position The shared position among all the list's
+     *        references (Bug 617): direct entries and included
+     *        references in document order.
+     * @return The reference node (borrowed), or nullptr when an
+     *         index is bad.
+     */
+    xmlNodePtr FindReferenceItem(const QString& Group, int Position);
+
+    /**
      * @brief Finds the reference group at a list path and group index.
      * @param Group The list path, such as "0" or "0.1".
      * @param GroupIndex The index of the <referencegroup> in that list.
@@ -1476,6 +1729,109 @@ private:
     QTreeWidgetItem* FindItemByKey(QTreeWidgetItem* Parent, const QString& Key) const;
 
     /**
+     * @brief What a Find step found (Bug 592).
+     *
+     * FindFound is a match without wrapping; FindWrapped is a
+     * match reached by wrapping around the end of the section
+     * or the document.
+     */
+    enum FindResult {
+        FindNotFound,
+        FindFound,
+        FindWrapped
+    };
+
+    /**
+     * @brief The first section item in the outline, in outline order (Bug 592).
+     * @param Parent The item to search under.
+     * @return The item, or nullptr when the document has no section.
+     */
+    QTreeWidgetItem* FindFirstSectionItem(QTreeWidgetItem* Parent) const;
+
+    /**
+     * @brief The section paths in document order: middle sections,
+     *        then back sections, each depth-first (Bug 592).
+     * @return The dotted paths, middle first.
+     */
+    QStringList FindSectionPaths() const;
+
+    /**
+     * @brief True when a section's body text holds the term (Bug 592).
+     *
+     * The section's model text decides, case-insensitively, so
+     * sections are never loaded just to look. The current
+     * section is never asked this way: its live editor text
+     * is searched instead.
+     * @param Path The section's dotted path.
+     * @param Term The text to look for.
+     * @return True when the model text contains the term.
+     */
+    bool FindSectionContains(const QString& Path, const QString& Term) const;
+
+    /**
+     * @brief Selects a section in the outline, loading it into
+     *        the section page (Bug 592).
+     *
+     * The switch goes through the outline selection, so the
+     * pending-edits guard runs and may refuse it on a parse
+     * error, exactly as a click would.
+     * @param Path The section's dotted path.
+     * @return False when the section could not be selected.
+     */
+    bool JumpToSection(const QString& Path);
+
+    /**
+     * @brief Finds from the cursor in the shown section, without
+     *        wrapping (Bug 592).
+     * @param Term The text to find.
+     * @param Forward True to search forward, false backward.
+     * @return True when a match was found and selected.
+     */
+    bool FindFromCursor(const QString& Term, bool Forward);
+
+    /**
+     * @brief Where a Find step starts from in the shown section (Bug 592).
+     *
+     * The search starts after the selection going forward and
+     * before it going backward, so a selection's far end is
+     * the origin, not the cursor position alone. With no
+     * selection the origin is the cursor position.
+     * @param Forward True for a forward search, false backward.
+     * @return The character offset the search starts from.
+     */
+    int FindSearchOrigin(bool Forward) const;
+
+    /**
+     * @brief Finds in the shown section, wrapping within it (Bug 592).
+     * @param Term The text to find.
+     * @param Forward True to search forward, false backward.
+     * @return What the search found.
+     */
+    FindResult FindInCurrentSection(const QString& Term, bool Forward);
+
+    /**
+     * @brief Finds across all sections, wrapping across them (Bug 592).
+     *
+     * The shown section is searched from the cursor first; then
+     * each following section in document order, by its model
+     * text, loading only the first section that holds a match;
+     * then the sections before it, and the start of the shown
+     * section up to the cursor, for the wrap. A search that
+     * finds nothing leaves the user in the section it started
+     * in, with the cursor where it was.
+     * @param Term The text to find.
+     * @param Forward True to search forward, false backward.
+     * @return What the search found.
+     */
+    FindResult FindInDocument(const QString& Term, bool Forward);
+
+    /**
+     * @brief Shows the Find bar, prefilling it with the current
+     *        selection when there is one (Bug 592).
+     */
+    void ShowFindBar();
+
+    /**
      * @brief Marks the document modified or not, updating the title.
      * @param Modified True when the document has unsaved changes.
      */
@@ -1537,6 +1893,54 @@ private:
     QString Xml2rfcPath() const;
 
     /**
+     * @brief Returns the xml2rfc version for the published marker (Bug 436).
+     *
+     * Runs the configured xml2rfc with --version and reads the
+     * version number from its output, with a short timeout so
+     * the UI never blocks indefinitely. The result is cached
+     * for the session, so the lookup runs at most once. On any
+     * failure (not configured, not found, timeout, unparseable
+     * output) returns "unknown".
+     * @return The version number, or "unknown".
+     */
+    QString Xml2rfcVersion();
+
+    /**
+     * @brief Locks or unlocks the UI for a published draft (Bug 436).
+     *
+     * Locking sets the four text editors read-only, disables
+     * every editing control in the details pages and the
+     * outline panel (section form controls, outline buttons,
+     * author/reference/settings/boilerplate/comment controls),
+     * and disables the Mark as Published and Generate SVG
+     * actions. Viewing stays live: scrolling, switching
+     * sections, the figure version picker, the format choices,
+     * the View buttons, and Run xml2rfc. Save follows the
+     * modified flag (see SetModified), so it stays enabled
+     * right after marking until the marker is saved. The
+     * window title carries "(published, read-only)" while
+     * locked. Unlocking restores the editors and the controls;
+     * the fill functions that own context-sensitive enablement
+     * re-run when their page is shown, so their states come
+     * back right. Call after every document load and after
+     * marking, before the outline rebuild, so the rebuild's
+     * fill functions compute their enablement on the locked
+     * or unlocked state.
+     * @param Published True when the shown draft carries the published marker.
+     */
+    void ApplyPublishedReadOnly(bool Published);
+
+    /**
+     * @brief True when the widget sits inside one of the four text editors (Bug 436).
+     *
+     * The read-only walk in ApplyPublishedReadOnly skips those
+     * subtrees: TextEditor::SetReadOnly owns their internals.
+     * @param Widget The widget to test.
+     * @return True when the widget is a text editor or inside one.
+     */
+    bool IsInTextEditor(QWidget* Widget) const;
+
+    /**
      * @brief Finds the v3 schema file next to the program.
      * @return The schema path, or empty when not found.
      */
@@ -1589,6 +1993,77 @@ private:
      * @return The validation result.
      */
     DocValidationResult ValidateAndReport(const QString& Path, bool AlwaysShow);
+
+    /**
+     * @brief Validates an edited XML text and reports the result (Bug 449).
+     *
+     * The check behind the XML tab's Edit XML box: the candidate
+     * text is validated in memory, before it is applied, so a
+     * schema-invalid edit never reaches the model. The schema is
+     * found the same way ValidateAndReport finds it; when it is
+     * missing the result says so and Checked is false, the same
+     * wording as ValidateAndReport. The candidate IS the
+     * document's next state, so the include filter runs on it
+     * directly: the ValidateAndReport Path gate (Path ==
+     * _FilePath) does not apply here, since the candidate has no
+     * file path yet. Anchor collisions are NOT reported here:
+     * they read the old document, and the post-save check still
+     * covers them. On a schema failure the Validate dialog shows
+     * the errors, in the same report format as ValidateAndReport
+     * ("Validating the edited XML"), and the result is returned
+     * so the caller can refuse the apply. A per-section
+     * candidate carries a header note: its line numbers are for
+     * the whole document, not for the XML tab text.
+     * @param XmlText The candidate XML text.
+     * @param WholeDocument True when the text is the whole
+     *        document, so its line numbers are the pane's own;
+     *        false for a per-section splice.
+     * @return The validation result.
+     */
+    DocValidationResult ValidateEditedXmlText(const QString& XmlText,
+                                              bool WholeDocument = true);
+
+    /**
+     * @brief Replaces the open document with an edited whole document (Bug 449).
+     *
+     * The full-document half of the XML tab's Edit XML box. The
+     * text is parsed into a throwaway document first: a parse
+     * error returns false with Error carrying the reason (its
+     * line included), and the open document is untouched. The
+     * text is then validated in memory; on a schema failure the
+     * Validate dialog already showed the errors, so Error stays
+     * empty, which tells the caller not to pop a second box.
+     * On a pass the editors are cleared first (while the old
+     * document still lives, so their refreshes are safe), the
+     * new document is moved in, the published lock follows the
+     * new marker, the outline is rebuilt on the current page
+     * (the same section when it survived the edit, else the
+     * first section, or the document settings), and the visible
+     * editor is reloaded from the new tree. A reload that
+     * dropped content the reader could not keep warns the same
+     * way a save does (Bug 546).
+     * @param XmlText The edited whole-document XML.
+     * @param Error Set to the parse reason on a parse failure;
+     *        left empty when the Validate dialog already showed
+     *        the schema errors.
+     * @return True when the document was replaced.
+     */
+    bool ApplyFullDocumentXml(const QString& XmlText, QString& Error);
+
+    /**
+     * @brief Saves the draft before an XML edit session starts (Bug 449).
+     *
+     * The XML tab's Edit XML box asks for this when it is
+     * checked on: the model as it stands is saved first, so
+     * aborting the edit returns to the saved state and no
+     * unsaved model work is at risk when the edit reloads the
+     * document. The save is best-effort, not a gate: when it
+     * fails (a save gate, a cancelled dialog, or a never-saved
+     * draft whose Save As was cancelled) edit mode still starts,
+     * with a status-bar warning that the file on disk is not
+     * the pre-edit state. A clean draft needs no save.
+     */
+    void OnEditXmlRequested();
 
     /**
      * @brief Leaves out the validation errors a resolved include explains.
@@ -1661,9 +2136,41 @@ private:
     int _ReferenceIncludeIndex;
     QString _SectionPath;
     bool _RunFailed;
+    // Bug 419 (xml2rfc, Doug 2026-12-04): xml2rfc runs once per
+    // selected format, sequentially, so a failure in one format
+    // does not block the others. _RunQueue holds the format
+    // arguments still to run ("--text", "--pdf", "--html", in
+    // that order); _RunCurrentFormat is the format of the run
+    // in progress (empty when no set is running); _RunAnyFailed
+    // records whether any run in the set failed.
+    QStringList _RunQueue;
+    QString _RunCurrentFormat;
+    bool _RunAnyFailed;
 
     QMenu* _FileMenu;
     QAction* _SaveAction;
+    // Bug 436: the File-menu Mark as Published action and the
+    // Generate SVG action (both disabled while the draft is
+    // published and read-only), and the formats page's Save and
+    // Run xml2rfc buttons. The bottom Save button follows the
+    // modified flag with the menu Save (see SetModified); the
+    // Run button stays enabled while published, so xml2rfc can
+    // still run on a published draft.
+    QAction* _MarkPublishedAction;
+    QAction* _GenerateSvgAction;
+    QPushButton* _BottomSaveButton;
+    QPushButton* _RunXml2rfcButton;
+    // Bug 436: true while the shown draft carries the published
+    // marker and the UI is locked read-only; _DocumentLoaded
+    // says a document has been loaded into the window at all
+    // (before that the Mark as Published action stays disabled).
+    bool _PublishedReadOnly;
+    bool _DocumentLoaded;
+    // Bug 436: the xml2rfc version found by Xml2rfcVersion, or
+    // "unknown"; _Xml2rfcVersionKnown says the lookup has run
+    // once this session, so it is not repeated.
+    QString _Xml2rfcVersion;
+    bool _Xml2rfcVersionKnown;
     QList<QAction*> _RecentActions;
 
     QTreeWidget* _Outline;
@@ -1715,13 +2222,27 @@ private:
     TextEditor* _SectionBodyEdit;
     QLabel* _SectionPreservedLabel;
     QLabel* _SectionRequiredLabel;
+    // The Find bar (Bug 592): hidden until Ctrl+F or Edit > Find
+    // shows it, on the section page under the body editor.
+    QWidget* _FindBar;
+    QLineEdit* _FindEdit;
+    QCheckBox* _FindEntireCheck;
+    QPushButton* _FindPreviousButton;
+    QPushButton* _FindNextButton;
+    QLabel* _FindStatusLabel;
     QLineEdit* _ReferenceGroupNameEdit;
     QPushButton* _AddReferenceEntryButton;
     QPushButton* _AddReferenceGroupButton;
     QPushButton* _AddNestedListButton;
+    QPushButton* _MoveGroupUpButton;
+    QPushButton* _MoveGroupDownButton;
+    QLabel* _ReferenceGroupPositionLabel;
     QLabel* _ReferenceGroupPreservedLabel;
     QLabel* _ReferenceIncludeLabel;
+    QLabel* _ReferenceIncludeExplanationLabel;
     QPushButton* _RemoveReferenceIncludeButton;
+    QPushButton* _MoveReferenceIncludeUpButton;
+    QPushButton* _MoveReferenceIncludeDownButton;
     QRadioButton* _ReferenceIncludeNormativeRadio;
     QRadioButton* _ReferenceIncludeInformativeRadio;
     QTableWidget* _DisplayReferenceTable;
@@ -1749,6 +2270,9 @@ private:
     QRadioButton* _ReferenceAuthorRadio;
     QRadioButton* _ReferenceEditorRadio;
     QPushButton* _RemoveReferenceAuthorButton;
+    QPushButton* _MoveEntryUpButton;
+    QPushButton* _MoveEntryDownButton;
+    QLabel* _ReferenceEntryPositionLabel;
     QLabel* _ReferenceEntryPreservedLabel;
     QLineEdit* _ReferenceGroupAnchorEdit;
     QLineEdit* _ReferenceGroupTargetEdit;

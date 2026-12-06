@@ -6,14 +6,14 @@
 #
 # See README.md for build instructions.
 
-QT += core gui widgets network
+QT += core gui widgets network svg svgwidgets
 
 CONFIG += c++20
 CONFIG -= app_bundle
 
 TARGET = InternetDraftsEditor
 TEMPLATE = app
-VERSION = 1.2.0
+VERSION = 1.3
 
 # Windows-only: the exe's icon. The .ico sits next to this file.
 win32 {

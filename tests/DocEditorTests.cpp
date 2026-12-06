@@ -1,14 +1,29 @@
 /**
  * @file DocEditorTests.cpp
- * @brief Qt Test suite for the ProtocolDocEditor (Bug 462).
+ * @brief Qt Test suite for the InternetDraftsEditor (Bug 462),
+ *        rewritten for the libxml2 document model.
  *
  * The first tests drive the text editor the way it is driven
  * by hand: typing keys, pressing the list button, and reading
- * back the paragraphs and the document blocks. Each test gets
+ * back the body nodes and the document blocks. Each test gets
  * a fresh TextEditor. The editor sources are compiled in
  * unchanged; the tests reach the editor only through its public
  * API, findChild, and QTest. No test reaches a private member,
  * and no hook was added to the editor for testing.
+ *
+ * The document model is a libxml2 tree (see
+ * doceditor-libxml2-design.md, sections 1, 2, 5, 6, 9, 10).
+ * The helpers build xmlNodePtr nodes (a <t> node for a plain
+ * paragraph, a <ul>/<ol>/<dl> node for a list, a <sourcecode>
+ * node for a code block), the editor takes them through
+ * SetBodyNodes, which deep-copies them, and BodyNodes returns
+ * deep copies the caller owns: the tests free each node passed
+ * to SetBodyNodes with xmlFreeNode right after the call, and
+ * free each read-back list with DocDocument::FreeNodes. Nodes
+ * borrowed from a DocDocument (Bug 467) are never freed. A
+ * failed comparison returns from the test early, so a failing
+ * run may leak its read-back nodes; a passing run frees them
+ * all.
  *
  * The three cases cover the three most recently fixed behaviors:
  * Enter in a plain paragraph (Bug 461), the list indent after
@@ -19,9 +34,18 @@
  * options mechanism (Bug 420), the src placeholder (Bug 466),
  * and the src-only load (Bug 467), including one test that
  * drives the gear's options menu and its Name prompt.
+ *
+ * @note COMPILE-UNTESTED: this VM cannot compile Qt C++, and
+ *       the libxml2 headers are not installed on this VM, so
+ *       the suite has not been compiled. Only libxml2 symbols
+ *       from the stable core list in the design doc, section
+ *       10, are used. Doug's build is the verification.
  */
 
+#include "DocModel.h"
 #include "TextEditor.h"
+
+#include <libxml/tree.h>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -74,40 +98,43 @@ static QPushButton* BulletedButtonOf(TextEditor* Editor)
 }
 
 /**
- * @brief The plain text of a paragraph: its top-level text runs
- *        joined, for paragraphs holding no markup.
- * @param Paragraph The paragraph.
+ * @brief The plain text of a node: its top-level text children
+ *        joined, for nodes holding no markup.
+ * @param Node The node; a <t> node for a plain paragraph.
  * @return The joined text.
  */
-static QString PlainTextOf(const DocParagraph& Paragraph)
+static QString PlainTextOf(xmlNodePtr Node)
 {
     QString Text;
-    for (const DocInline& Run : Paragraph.Runs) {
-        if (Run.Kind == DocInlineKind::Text) {
-            Text += Run.Text;
+    if (Node == nullptr) {
+        return Text;
+    }
+    for (xmlNodePtr Child = Node->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type == XML_TEXT_NODE && Child->content != nullptr) {
+            Text += QString::fromUtf8(
+                reinterpret_cast<const char*>(Child->content));
         }
     }
     return Text;
 }
 
 /**
- * @brief Builds a list paragraph: one list run holding one item
- *        paragraph per given text.
- * @param Kind The list element name: ul, ol, or dl.
- * @param Items The item texts.
- * @return The list paragraph.
+ * @brief Builds a plain paragraph node: a <t> element holding
+ *        the given text, empty when the text is empty.
+ * @param Text The paragraph text.
+ * @return The node; the caller owns it and must free it with
+ *         xmlFreeNode.
+ * @note SetBodyNodes deep-copies the node, so the caller frees
+ *       its own node right after the call.
  */
-static DocParagraph MakeListParagraph(const QString& Kind,
-                                      const QStringList& Items)
+static xmlNodePtr MakePlainParagraph(const QString& Text)
 {
-    DocInline ListRun;
-    ListRun.Kind = DocInlineKind::Element;
-    ListRun.Name = Kind;
-    for (const QString& Item : Items) {
-        ListRun.Items.append(DocParagraph::FromPlainText(Item));
-    }
-    DocParagraph Paragraph;
-    Paragraph.Runs.append(ListRun);
+    xmlNodePtr Paragraph = xmlNewNode(
+        nullptr, reinterpret_cast<const xmlChar*>("t"));
+    QByteArray TextUtf8 = Text.toUtf8();
+    xmlNodeSetContent(Paragraph,
+                      reinterpret_cast<const xmlChar*>(TextUtf8.constData()));
     return Paragraph;
 }
 
@@ -120,113 +147,161 @@ static DocParagraph MakeListParagraph(const QString& Kind,
 static QTextBlock BlockAt(QTextDocument* Document, int Index)
 {
     QTextBlock Block = Document->begin();
-    for (int i = 0; i < Index && Block.isValid(); ++i) {
+    for (int Step = 0; Step < Index && Block.isValid(); ++Step) {
         Block = Block.next();
     }
     return Block;
 }
 
 /**
- * @brief Builds a sourcecode paragraph: one sourcecode element
- *        run with the given attributes and text.
+ * @brief Builds a list node: a <ul>, <ol>, or <dl> element
+ *        holding one item per given text.
+ *
+ * A bulleted or numbered item is an <li> holding a <t> with
+ * the text. A definition item is a <dt> holding the text
+ * directly: the old helper's items carried no continuation
+ * flag, so every one of them was a term. The tests only
+ * exercise "ul".
+ * @param Kind The list element name: ul, ol, or dl.
+ * @param Items The item texts.
+ * @return The node; the caller owns it and must free it with
+ *         xmlFreeNode.
+ * @note SetBodyNodes deep-copies the node, so the caller frees
+ *       its own node right after the call.
+ */
+static xmlNodePtr MakeListParagraph(const QString& Kind,
+                                    const QStringList& Items)
+{
+    QByteArray KindUtf8 = Kind.toUtf8();
+    xmlNodePtr List = xmlNewNode(
+        nullptr,
+        reinterpret_cast<const xmlChar*>(KindUtf8.constData()));
+    for (const QString& Item : Items) {
+        QByteArray ItemUtf8 = Item.toUtf8();
+        const xmlChar* ItemText =
+            reinterpret_cast<const xmlChar*>(ItemUtf8.constData());
+        if (Kind == QStringLiteral("dl")) {
+            xmlNewChild(List, nullptr,
+                        reinterpret_cast<const xmlChar*>("dt"), ItemText);
+        } else {
+            xmlNodePtr ListItem = xmlNewChild(
+                List, nullptr, reinterpret_cast<const xmlChar*>("li"),
+                nullptr);
+            xmlNewChild(ListItem, nullptr,
+                        reinterpret_cast<const xmlChar*>("t"), ItemText);
+        }
+    }
+    return List;
+}
+
+/**
+ * @brief Builds a sourcecode node: a <sourcecode> element with
+ *        the given attributes and text.
  * @param Attributes The element's attributes, in order.
  * @param Text The code text, lines joined with newlines; empty
  *        for a src-only block.
- * @return The paragraph.
+ * @return The node; the caller owns it and must free it with
+ *         xmlFreeNode.
+ * @note SetBodyNodes deep-copies the node, so the caller frees
+ *       its own node right after the call.
  */
-static DocParagraph MakeSourceParagraph(
+static xmlNodePtr MakeSourceParagraph(
     const QVector<QPair<QString, QString>>& Attributes,
     const QString& Text)
 {
-    DocInline SourceRun;
-    SourceRun.Kind = DocInlineKind::Element;
-    SourceRun.Name = QStringLiteral("sourcecode");
-    SourceRun.Attributes = Attributes;
+    xmlNodePtr Source = xmlNewNode(
+        nullptr, reinterpret_cast<const xmlChar*>("sourcecode"));
+    for (const QPair<QString, QString>& Attribute : Attributes) {
+        QByteArray NameUtf8 = Attribute.first.toUtf8();
+        QByteArray ValueUtf8 = Attribute.second.toUtf8();
+        xmlSetProp(Source,
+                   reinterpret_cast<const xmlChar*>(NameUtf8.constData()),
+                   reinterpret_cast<const xmlChar*>(ValueUtf8.constData()));
+    }
     if (!Text.isEmpty()) {
-        DocInline Content;
-        Content.Kind = DocInlineKind::Text;
-        Content.Text = Text;
-        SourceRun.Children.append(Content);
+        QByteArray TextUtf8 = Text.toUtf8();
+        xmlNodeSetContent(
+            Source,
+            reinterpret_cast<const xmlChar*>(TextUtf8.constData()));
     }
-    DocParagraph Paragraph;
-    Paragraph.Runs.append(SourceRun);
-    return Paragraph;
+    return Source;
 }
 
 /**
- * @brief The sourcecode run of a paragraph, when it holds one.
- * @param Paragraph The paragraph.
- * @return The run, or a default run when the paragraph holds
- *         no single sourcecode run.
+ * @brief The sourcecode node itself, when the given node is
+ *        one.
+ * @param Node The node.
+ * @return The node, or nullptr when it is not a <sourcecode>
+ *         element.
  */
-static DocInline SourceRunOf(const DocParagraph& Paragraph)
+static xmlNodePtr SourceRunOf(xmlNodePtr Node)
 {
-    if (Paragraph.Runs.size() == 1 &&
-        Paragraph.Runs[0].Kind == DocInlineKind::Element &&
-        Paragraph.Runs[0].Name == QStringLiteral("sourcecode")) {
-        return Paragraph.Runs[0];
+    if (Node != nullptr &&
+        DocDocument::NodeNameEquals(Node, "sourcecode")) {
+        return Node;
     }
-    return DocInline();
+    return nullptr;
 }
 
 /**
- * @brief The value of one attribute of a sourcecode run.
- * @param Run The run.
+ * @brief The value of one attribute of a sourcecode node.
+ * @param Node The node.
  * @param Name The attribute name.
  * @return The value, empty when the attribute is absent.
  */
-static QString SourceAttributeOf(const DocInline& Run, const QString& Name)
+static QString SourceAttributeOf(xmlNodePtr Node, const QString& Name)
 {
-    for (const QPair<QString, QString>& Attribute : Run.Attributes) {
-        if (Attribute.first == Name) {
-            return Attribute.second;
-        }
+    if (Node == nullptr) {
+        return QString();
     }
-    return QString();
+    QByteArray NameUtf8 = Name.toUtf8();
+    return DocDocument::NodeAttribute(Node, NameUtf8.constData());
 }
 
 /**
- * @brief The code text of a sourcecode run: its text children
+ * @brief The code text of a sourcecode node: its text children
  *        joined.
- * @param Run The run.
+ * @param Node The node.
  * @return The text, empty for a src-only block.
  */
-static QString SourceTextOf(const DocInline& Run)
+static QString SourceTextOf(xmlNodePtr Node)
 {
-    QString Text;
-    for (const DocInline& Child : Run.Children) {
-        if (Child.Kind == DocInlineKind::Text) {
-            Text += Child.Text;
-        }
-    }
-    return Text;
+    return PlainTextOf(Node);
 }
 
 /**
- * @brief Asserts one read-back holds a sourcecode paragraph
- *        with the given attributes and text.
- * @param Paragraphs The read-back paragraphs.
+ * @brief Asserts one read-back holds a sourcecode node with the
+ *        given attributes and text, then frees the nodes.
+ *
+ * The list is taken by value because it holds deep copies the
+ * caller owns: BodyNodes hands them to this check, which owns
+ * them from here on.
+ * @param Nodes The read-back nodes.
  * @param Name The expected name attribute, empty when absent.
  * @param Type The expected type attribute, empty when absent.
  * @param Markers The expected markers attribute, empty when absent.
  * @param Src The expected src attribute, empty when absent.
  * @param Text The expected code text, empty for a src-only block.
+ * @note A failed comparison returns from this check early, so
+ *       a failing run may leak the read-back nodes; a passing
+ *       run frees them all.
  */
-static void VerifySourceReadBack(const QVector<DocParagraph>& Paragraphs,
+static void VerifySourceReadBack(QVector<xmlNodePtr> Nodes,
                                  const QString& Name,
                                  const QString& Type,
                                  const QString& Markers,
                                  const QString& Src,
                                  const QString& Text)
 {
-    QCOMPARE(Paragraphs.size(), 1);
-    DocInline Run = SourceRunOf(Paragraphs[0]);
-    QCOMPARE(Run.Name, QStringLiteral("sourcecode"));
+    QCOMPARE(Nodes.size(), 1);
+    xmlNodePtr Run = SourceRunOf(Nodes[0]);
+    QVERIFY(Run != nullptr);
     QCOMPARE(SourceAttributeOf(Run, QStringLiteral("name")), Name);
     QCOMPARE(SourceAttributeOf(Run, QStringLiteral("type")), Type);
     QCOMPARE(SourceAttributeOf(Run, QStringLiteral("markers")), Markers);
     QCOMPARE(SourceAttributeOf(Run, QStringLiteral("src")), Src);
     QCOMPARE(SourceTextOf(Run), Text);
+    DocDocument::FreeNodes(Nodes);
 }
 
 /**
@@ -329,7 +404,7 @@ private slots:
 
     /**
      * @brief Toggling the markers off removes the gear and
-     *        toggling them on restores it, and the paragraphs
+     *        toggling them on restores it, and the body nodes
      *        read back the same either way (Bug 420).
      */
     void Bug420MarkersToggle();
@@ -342,7 +417,7 @@ private slots:
     void Bug466SrcPlaceholder();
 
     /**
-     * @brief The placeholder never reaches the paragraphs, and
+     * @brief The placeholder never reaches the body nodes, and
      *        changing the src restamps it with the new file
      *        (Bug 466).
      */
@@ -350,7 +425,7 @@ private slots:
 
     /**
      * @brief A draft holding a src-only sourcecode element loads
-     *        it as a modeled paragraph, and the text edit shows
+     *        it as a modeled body node, and the text edit shows
      *        the gear and the placeholder for it (Bug 467).
      */
     void Bug467SrcOnlyLoadsAsParagraph();
@@ -387,16 +462,19 @@ void DocEditorTests::Bug461EnterDouble()
     // new line in the same paragraph, and the second, on the
     // empty line, splits the block.
     QTextEdit* Edit = TextEditOf(_Editor);
-    _Editor->SetParagraphs({DocParagraph::FromPlainText(QString())});
+    xmlNodePtr Empty = MakePlainParagraph(QString());
+    _Editor->SetBodyNodes({Empty});
+    xmlFreeNode(Empty);
     QTest::keyClicks(Edit, QStringLiteral("line 1"));
     QTest::keyClick(Edit, Qt::Key_Return);
     QTest::keyClick(Edit, Qt::Key_Return);
     QTest::keyClicks(Edit, QStringLiteral("word"));
     QCOMPARE(Edit->document()->blockCount(), 2);
-    QVector<DocParagraph> Paragraphs = _Editor->Paragraphs();
-    QCOMPARE(Paragraphs.size(), 2);
-    QCOMPARE(PlainTextOf(Paragraphs[0]), QStringLiteral("line 1"));
-    QCOMPARE(PlainTextOf(Paragraphs[1]), QStringLiteral("word"));
+    QVector<xmlNodePtr> Nodes = _Editor->BodyNodes();
+    QCOMPARE(Nodes.size(), 2);
+    QCOMPARE(PlainTextOf(Nodes[0]), QStringLiteral("line 1"));
+    QCOMPARE(PlainTextOf(Nodes[1]), QStringLiteral("word"));
+    DocDocument::FreeNodes(Nodes);
 }
 
 void DocEditorTests::Bug461EnterSingle()
@@ -405,14 +483,17 @@ void DocEditorTests::Bug461EnterSingle()
     // break reads back as a newline, so the paragraph holds
     // both lines.
     QTextEdit* Edit = TextEditOf(_Editor);
-    _Editor->SetParagraphs({DocParagraph::FromPlainText(QString())});
+    xmlNodePtr Empty = MakePlainParagraph(QString());
+    _Editor->SetBodyNodes({Empty});
+    xmlFreeNode(Empty);
     QTest::keyClicks(Edit, QStringLiteral("line 1"));
     QTest::keyClick(Edit, Qt::Key_Return);
     QTest::keyClicks(Edit, QStringLiteral("word"));
     QCOMPARE(Edit->document()->blockCount(), 1);
-    QVector<DocParagraph> Paragraphs = _Editor->Paragraphs();
-    QCOMPARE(Paragraphs.size(), 1);
-    QCOMPARE(PlainTextOf(Paragraphs[0]), QStringLiteral("line 1\nword"));
+    QVector<xmlNodePtr> Nodes = _Editor->BodyNodes();
+    QCOMPARE(Nodes.size(), 1);
+    QCOMPARE(PlainTextOf(Nodes[0]), QStringLiteral("line 1\nword"));
+    DocDocument::FreeNodes(Nodes);
 }
 
 void DocEditorTests::Bug461BulletedButton()
@@ -421,7 +502,9 @@ void DocEditorTests::Bug461BulletedButton()
     // first line stays a plain paragraph. The Bug 461 report
     // was the button always making line 1 the bullet.
     QTextEdit* Edit = TextEditOf(_Editor);
-    _Editor->SetParagraphs({DocParagraph::FromPlainText(QString())});
+    xmlNodePtr Empty = MakePlainParagraph(QString());
+    _Editor->SetBodyNodes({Empty});
+    xmlFreeNode(Empty);
     QTest::keyClicks(Edit, QStringLiteral("line 1"));
     QTest::keyClick(Edit, Qt::Key_Return);
     QTest::keyClick(Edit, Qt::Key_Return);
@@ -447,10 +530,11 @@ void DocEditorTests::Bug459ListIndent()
     // the list. The blocks asserted, in document order, are
     // the two items, the continuation, and the new item.
     QTextEdit* Edit = TextEditOf(_Editor);
-    _Editor->SetParagraphs(
-        {MakeListParagraph(QStringLiteral("ul"),
-                           {QStringLiteral("First"),
-                            QStringLiteral("Second")})});
+    xmlNodePtr List = MakeListParagraph(QStringLiteral("ul"),
+                                        {QStringLiteral("First"),
+                                         QStringLiteral("Second")});
+    _Editor->SetBodyNodes({List});
+    xmlFreeNode(List);
     QTextDocument* Document = Edit->document();
     QCOMPARE(Document->blockCount(), 2);
     QVERIFY(BlockAt(Document, 0).textList() != nullptr);
@@ -486,12 +570,15 @@ void DocEditorTests::Bug460ParagraphSpacing()
     // font's line spacing, the same value the editor's
     // ParagraphGap helper returns); list blocks sit tight.
     // Pure state check: no keys are simulated.
-    _Editor->SetParagraphs(
-        {DocParagraph::FromPlainText(QStringLiteral("Alpha")),
-         DocParagraph::FromPlainText(QStringLiteral("Beta")),
-         MakeListParagraph(QStringLiteral("ul"),
-                           {QStringLiteral("First"),
-                            QStringLiteral("Second")})});
+    xmlNodePtr Alpha = MakePlainParagraph(QStringLiteral("Alpha"));
+    xmlNodePtr Beta = MakePlainParagraph(QStringLiteral("Beta"));
+    xmlNodePtr List = MakeListParagraph(QStringLiteral("ul"),
+                                        {QStringLiteral("First"),
+                                         QStringLiteral("Second")});
+    _Editor->SetBodyNodes({Alpha, Beta, List});
+    xmlFreeNode(Alpha);
+    xmlFreeNode(Beta);
+    xmlFreeNode(List);
     QTextDocument* Document = TextEditOf(_Editor)->document();
     qreal Gap = QFontMetrics(Document->defaultFont()).lineSpacing();
     QCOMPARE(Document->blockCount(), 4);
@@ -545,7 +632,7 @@ void DocEditorTests::Bug420GearShowsAndTooltip()
     // A two-line sourcecode block with name, type, and markers
     // set. The sweep puts one gear at the start of the first
     // block only, with the set options as its hover text, and
-    // the paragraphs read back without the gear.
+    // the body nodes read back without the gear.
     SetMarkersShown(_Editor, true);
     QVector<QPair<QString, QString>> Attributes;
     Attributes.append(QPair<QString, QString>(
@@ -554,8 +641,10 @@ void DocEditorTests::Bug420GearShowsAndTooltip()
         QStringLiteral("type"), QStringLiteral("c")));
     Attributes.append(QPair<QString, QString>(
         QStringLiteral("markers"), QStringLiteral("true")));
-    _Editor->SetParagraphs({MakeSourceParagraph(
-        Attributes, QStringLiteral("int x;\nint y;"))});
+    xmlNodePtr Source = MakeSourceParagraph(
+        Attributes, QStringLiteral("int x;\nint y;"));
+    _Editor->SetBodyNodes({Source});
+    xmlFreeNode(Source);
     QTextDocument* Document = TextEditOf(_Editor)->document();
     QCOMPARE(Document->blockCount(), 2);
     QCOMPARE(BlockAt(Document, 0).text(),
@@ -566,7 +655,7 @@ void DocEditorTests::Bug420GearShowsAndTooltip()
     QCOMPARE(First.fragment().charFormat().toolTip(),
              QStringLiteral("Source code: name \"Sample\", type \"c\", "
                             "markers on\nRight-click to change options."));
-    VerifySourceReadBack(_Editor->Paragraphs(), QStringLiteral("Sample"),
+    VerifySourceReadBack(_Editor->BodyNodes(), QStringLiteral("Sample"),
                          QStringLiteral("c"), QStringLiteral("true"),
                          QString(), QStringLiteral("int x;\nint y;"));
 }
@@ -574,7 +663,7 @@ void DocEditorTests::Bug420GearShowsAndTooltip()
 void DocEditorTests::Bug420MarkersToggle()
 {
     // Toggling the markers off removes the gear and toggling
-    // them on puts it back, and the paragraphs read back the
+    // them on puts it back, and the body nodes read back the
     // same either way: the markers are display only. The test
     // ends with the markers on, the state the other tests
     // assume.
@@ -584,20 +673,22 @@ void DocEditorTests::Bug420MarkersToggle()
         QStringLiteral("name"), QStringLiteral("Sample")));
     Attributes.append(QPair<QString, QString>(
         QStringLiteral("markers"), QStringLiteral("true")));
-    _Editor->SetParagraphs({MakeSourceParagraph(
-        Attributes, QStringLiteral("int x;"))});
+    xmlNodePtr Source = MakeSourceParagraph(
+        Attributes, QStringLiteral("int x;"));
+    _Editor->SetBodyNodes({Source});
+    xmlFreeNode(Source);
     QTextDocument* Document = TextEditOf(_Editor)->document();
     QCOMPARE(BlockAt(Document, 0).text(),
              QString(QChar(0x2699)) + QStringLiteral("int x;"));
     SetMarkersShown(_Editor, false);
     QCOMPARE(BlockAt(Document, 0).text(), QStringLiteral("int x;"));
-    VerifySourceReadBack(_Editor->Paragraphs(), QStringLiteral("Sample"),
+    VerifySourceReadBack(_Editor->BodyNodes(), QStringLiteral("Sample"),
                          QString(), QStringLiteral("true"),
                          QString(), QStringLiteral("int x;"));
     SetMarkersShown(_Editor, true);
     QCOMPARE(BlockAt(Document, 0).text(),
              QString(QChar(0x2699)) + QStringLiteral("int x;"));
-    VerifySourceReadBack(_Editor->Paragraphs(), QStringLiteral("Sample"),
+    VerifySourceReadBack(_Editor->BodyNodes(), QStringLiteral("Sample"),
                          QString(), QStringLiteral("true"),
                          QString(), QStringLiteral("int x;"));
 }
@@ -612,7 +703,9 @@ void DocEditorTests::Bug466SrcPlaceholder()
     QVector<QPair<QString, QString>> Attributes;
     Attributes.append(QPair<QString, QString>(
         QStringLiteral("src"), QStringLiteral("Examples/TestFile.cpp")));
-    _Editor->SetParagraphs({MakeSourceParagraph(Attributes, QString())});
+    xmlNodePtr Source = MakeSourceParagraph(Attributes, QString());
+    _Editor->SetBodyNodes({Source});
+    xmlFreeNode(Source);
     QTextDocument* Document = TextEditOf(_Editor)->document();
     QCOMPARE(Document->blockCount(), 1);
     QCOMPARE(BlockAt(Document, 0).text(),
@@ -631,35 +724,41 @@ void DocEditorTests::Bug466SrcPlaceholder()
     QCOMPARE(BlockAt(Document, 0).text(),
              QStringLiteral("<Src=Examples/TestFile.cpp>"));
     SetMarkersShown(_Editor, true);
-    _Editor->SetParagraphs({MakeSourceParagraph(
-        QVector<QPair<QString, QString>>(), QStringLiteral("int x;"))});
+    xmlNodePtr SourceWithText = MakeSourceParagraph(
+        QVector<QPair<QString, QString>>(), QStringLiteral("int x;"));
+    _Editor->SetBodyNodes({SourceWithText});
+    xmlFreeNode(SourceWithText);
     QCOMPARE(BlockAt(Document, 0).text(),
              QString(QChar(0x2699)) + QStringLiteral("int x;"));
 }
 
 void DocEditorTests::Bug466PlaceholderStrippedAndRestamped()
 {
-    // The placeholder never reaches the paragraphs: the
+    // The placeholder never reaches the body nodes: the
     // read-back holds the src attribute and no text. Changing
     // the src restamps the placeholder with the new file.
     SetMarkersShown(_Editor, true);
     QVector<QPair<QString, QString>> First;
     First.append(QPair<QString, QString>(
         QStringLiteral("src"), QStringLiteral("Examples/TestFile.cpp")));
-    _Editor->SetParagraphs({MakeSourceParagraph(First, QString())});
+    xmlNodePtr FirstSource = MakeSourceParagraph(First, QString());
+    _Editor->SetBodyNodes({FirstSource});
+    xmlFreeNode(FirstSource);
     QTextDocument* Document = TextEditOf(_Editor)->document();
-    VerifySourceReadBack(_Editor->Paragraphs(), QString(), QString(),
+    VerifySourceReadBack(_Editor->BodyNodes(), QString(), QString(),
                          QString(),
                          QStringLiteral("Examples/TestFile.cpp"),
                          QString());
     QVector<QPair<QString, QString>> Second;
     Second.append(QPair<QString, QString>(
         QStringLiteral("src"), QStringLiteral("Other/File.cpp")));
-    _Editor->SetParagraphs({MakeSourceParagraph(Second, QString())});
+    xmlNodePtr SecondSource = MakeSourceParagraph(Second, QString());
+    _Editor->SetBodyNodes({SecondSource});
+    xmlFreeNode(SecondSource);
     QCOMPARE(BlockAt(Document, 0).text(),
              QString(QChar(0x2699)) +
                  QStringLiteral("<Src=Other/File.cpp>"));
-    VerifySourceReadBack(_Editor->Paragraphs(), QString(), QString(),
+    VerifySourceReadBack(_Editor->BodyNodes(), QString(), QString(),
                          QString(), QStringLiteral("Other/File.cpp"),
                          QString());
 }
@@ -667,12 +766,11 @@ void DocEditorTests::Bug466PlaceholderStrippedAndRestamped()
 void DocEditorTests::Bug467SrcOnlyLoadsAsParagraph()
 {
     // A draft holding a src-only sourcecode element loads it
-    // as a modeled paragraph, not a preserved block: the
-    // paragraph carries the src attribute and no text, and the
-    // text edit shows the gear and the placeholder for it.
-    // The file is written to a temporary file and closed before
-    // reading, so the reader opens it the way it opens any
-    // draft.
+    // as a modeled body node, not a preserved node: the node
+    // carries the src attribute and no text, and the text edit
+    // shows the gear and the placeholder for it. The file is
+    // written to a temporary file and closed before reading, so
+    // the reader opens it the way it opens any draft.
     QTemporaryFile File;
     QVERIFY(File.open());
     File.write("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
@@ -697,16 +795,19 @@ void DocEditorTests::Bug467SrcOnlyLoadsAsParagraph()
     DocDocument Loaded;
     QString Error;
     QVERIFY2(Loaded.ReadXml(File.fileName(), Error), qPrintable(Error));
-    QCOMPARE(Loaded.MiddleSections.size(), 1);
-    QCOMPARE(Loaded.MiddleSections[0].Paragraphs.size(), 1);
-    DocInline Run =
-        SourceRunOf(Loaded.MiddleSections[0].Paragraphs[0]);
-    QCOMPARE(Run.Name, QStringLiteral("sourcecode"));
+    // Sections and Nodes are borrowed from Loaded and are never
+    // freed; SetBodyNodes deep-copies the nodes it is given.
+    QVector<xmlNodePtr> Sections = Loaded.TopSectionNodes();
+    QCOMPARE(Sections.size(), 1);
+    QVector<xmlNodePtr> Nodes = DocDocument::BodyNodes(Sections[0]);
+    QCOMPARE(Nodes.size(), 1);
+    xmlNodePtr Run = SourceRunOf(Nodes[0]);
+    QVERIFY(Run != nullptr);
     QCOMPARE(SourceAttributeOf(Run, QStringLiteral("src")),
              QStringLiteral("Examples/TestFile.cpp"));
     QCOMPARE(SourceTextOf(Run), QString());
     SetMarkersShown(_Editor, true);
-    _Editor->SetParagraphs(Loaded.MiddleSections[0].Paragraphs);
+    _Editor->SetBodyNodes(Nodes);
     QTextDocument* Document = TextEditOf(_Editor)->document();
     QCOMPARE(BlockAt(Document, 0).text(),
              QString(QChar(0x2699)) +
@@ -729,8 +830,10 @@ void DocEditorTests::Bug420OptionsMenuName()
         QStringLiteral("name"), QStringLiteral("Sample")));
     Attributes.append(QPair<QString, QString>(
         QStringLiteral("type"), QStringLiteral("c")));
-    _Editor->SetParagraphs({MakeSourceParagraph(
-        Attributes, QStringLiteral("int x;"))});
+    xmlNodePtr Source = MakeSourceParagraph(
+        Attributes, QStringLiteral("int x;"));
+    _Editor->SetBodyNodes({Source});
+    xmlFreeNode(Source);
     QTextEdit* Edit = TextEditOf(_Editor);
     QTextDocument* Document = Edit->document();
     QVERIFY(BlockAt(Document, 0).text().startsWith(QChar(0x2699)));
@@ -796,7 +899,7 @@ void DocEditorTests::Bug420OptionsMenuName()
     QPoint GearPos = Edit->cursorRect(Cursor).center();
     QTest::mouseClick(Edit->viewport(), Qt::RightButton, Qt::NoModifier,
                       GearPos);
-    VerifySourceReadBack(_Editor->Paragraphs(), QStringLiteral("Renamed"),
+    VerifySourceReadBack(_Editor->BodyNodes(), QStringLiteral("Renamed"),
                          QStringLiteral("c"), QString(),
                          QString(), QStringLiteral("int x;"));
 }

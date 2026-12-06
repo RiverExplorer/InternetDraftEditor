@@ -34,8 +34,8 @@ the text of the document goes.
   submissionType "IETF" (xml2rfc requires a category for IETF
   submissions); the reader keeps the category a file already has.
 - File > Run xml2rfc runs xml2rfc on the saved file and shows its
-  output. The xml2rfc program path is remembered (File > Set xml2rfc
-  Path...); it defaults to `xml2rfc` on the PATH.
+  output. The xml2rfc program path is remembered (Settings >
+  Preferences...); it defaults to `xml2rfc` on the PATH.
 - File > Open reads back the subset this version writes. A file
   holding content this version does not edit yet (artwork,
   tables) opens with a warning, and saving
@@ -1138,7 +1138,7 @@ with a relative path, and defines `LIBXML_STATIC`.
 
 xml2rfc must be installed for File > Run xml2rfc: `pip install
 xml2rfc` (Python). If `xml2rfc` is not on the PATH, set the full
-program path with Settings > Set xml2rfc Path...
+program path with Settings > Preferences...
 
 For validation, nothing needs placing by hand: the program
 installs the schemas itself on startup (see Goal #2 above). A

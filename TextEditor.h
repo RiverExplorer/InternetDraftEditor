@@ -68,12 +68,17 @@
 #define DOCEDITOR_TEXTEDITOR_H
 
 #include <QWidget>
+#include <QStringList>
+
+#include <functional>
 
 #include <libxml/tree.h>
 
 #include "DocModel.h"
+#include "DocValidator.h"
 
 class QEvent;
+class QAction;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -126,13 +131,17 @@ public:
      * cross-reference at the given target element;
      * InternalSectionXrefAction does the same for a section
      * picked in the Reference menu, then asks which form the
-     * cross-reference takes.
+     * cross-reference takes; CiteExternalByAnchorAction cites an
+     * external reference named by its anchor, looking it up at
+     * bib.ietf.org when the document does not provide it yet
+     * (Bug 428).
      */
     enum ReferenceAction
     {
         NewReferenceAction = 0,
         InternalReferenceAction = 1,
-        InternalSectionXrefAction = 2
+        InternalSectionXrefAction = 2,
+        CiteExternalByAnchorAction = 3
     };
 
     /**
@@ -491,11 +500,167 @@ public:
                              const QString& Value);
 
     /**
+     * @brief Generates an SVG version of the figure's ASCII-art
+     *        version with aasvg (Bug 419).
+     *
+     * The ASCII text showing is saved into its version first, so
+     * the generator reads the text as edited. aasvg is run as a
+     * subprocess (found on the PATH); its SVG output becomes a
+     * new <artwork type="svg"> version in the artset, or replaces
+     * the SVG version already there. The output's <style> element
+     * is flattened into presentation attributes first, because
+     * the SVG-1.2-RFC grammar in v3.rng does not allow <style>
+     * inside <svg>. A figure holding one ASCII version is wrapped
+     * in an <artset> holding the ASCII version and the new SVG
+     * version. After generating, the picker shows the SVG version and a status message confirms it. When
+     * aasvg is not found, fails, or produces no SVG, the user is
+     * told and nothing is added. Nothing happens when the version
+     * showing is already SVG, or the ASCII artwork is empty.
+     * @param FirstBlockPos The figure's first block, in the editor.
+     */
+    void GenerateSvgForFigure(int FirstBlockPos);
+
+    /**
+     * @brief Generates an SVG version for every figure holding
+     *        ASCII art, in one run (Bug 419).
+     *
+     * The run first lists what it is about to do, so the list can
+     * be checked before anything is converted: a confirmation
+     * dialog shows the figures found, split into the ones that
+     * will gain a new SVG version and the ones whose existing SVG
+     * version will be regenerated, with a Generate button to
+     * proceed and a Cancel button to abort. Only after Generate
+     * does it convert anything. Each figure is generated from
+     * its ASCII version, whichever version is showing; a figure
+     * with no ASCII version is skipped, and a figure whose
+     * generation fails is recorded and the run continues with
+     * the rest. A summary dialog at the end reports how many
+     * figures gained a new SVG version, how many were
+     * regenerated, how many were skipped, and the figures that
+     * failed with the reason for each. Nothing is converted when
+     * aasvg is not found (the install message is shown instead).
+     * The document's figures are updated in the model; the
+     * caller refreshes the visible section afterwards.
+     * @param ShownKeys Receives the keys (the anchor, else the
+     *        title) of the figures that gained a new SVG version,
+     *        in document order, so the caller can show those
+     *        versions in the visible section.
+     * @return True when at least one figure gained or replaced
+     *         an SVG version.
+     */
+    bool GenerateSvgForAllFigures(QStringList& ShownKeys);
+
+    /**
+     * @brief Shows the SVG version of the figures named by key
+     *        (Bug 419).
+     *
+     * Each key is a figure's anchor, else its title, as returned
+     * by GenerateSvgForAllFigures. A figure whose key matches is
+     * switched to show its SVG version (the same rebuild as
+     * switching versions with the picker). A figure with no SVG
+     * version, or no key match, is left alone.
+     * @param Keys The figure keys to show as SVG.
+     */
+    void ShowSvgVersionsForFigures(const QStringList& Keys);
+
+    /**
+     * @brief Shows the figure's SVG version in a view-only pop-up
+     *        (Bug 419).
+     *
+     * The SVG is rendered from the model (the preserved SVG of
+     * the version showing) with QtSvg. The dialog is view-only:
+     * it has no editing and nothing writes back. It fits the
+     * SVG, with scrollbars when the SVG is large, and closes
+     * with Escape or its Close button. Nothing happens when the
+     * version showing is not SVG.
+     * @param FirstBlockPos The figure's first block, in the editor.
+     */
+    void ViewSvgForFigure(int FirstBlockPos);
+
+    /**
+     * @brief Shows a figure's SVG version in a view-only pop-up
+     *        (Bug 419 v4).
+     *
+     * The inline "[View SVG]" control in the text pane calls
+     * this: it shows the figure's SVG version even when the
+     * ASCII version is showing, so the reader need not switch
+     * versions first. The visible version is used when it is
+     * SVG, else the first SVG version. Nothing happens when
+     * the figure has no SVG version: the marker only appears
+     * when there is one.
+     * @param FirstBlockPos The figure's first block, in the editor.
+     */
+    void ViewSvgVersionForFigure(int FirstBlockPos);
+
+    /**
      * @brief Moves the cursor to a range, clamped to the document.
      * @param Start The first character of the range.
      * @param End The character after the range.
      */
     void RestoreSelection(int Start, int End);
+
+    /**
+     * @brief Which body this editor is showing (Bug 447).
+     *
+     * The full-document XML view needs to know which section,
+     * abstract, or note the text pane belongs to, so the live
+     * body nodes can be folded into the full document in place
+     * of that parent's stored body.
+     */
+    enum class BodyParentKind
+    {
+        None,
+        Section,
+        Abstract,
+        Note,
+        Boilerplate
+    };
+
+    /**
+     * @brief Sets which body this editor is showing (Bug 447).
+     *
+     * The owner calls this on every fill, next to SetBodyNodes:
+     * the section path for a section, the boilerplate section
+     * index for a boilerplate section, the note index for a
+     * note, and empty for the abstract. Clear forgets it. The
+     * kind and path are resolved afresh against the document
+     * on every refresh, so no stored tree pointer can go stale
+     * when another document is opened.
+     * @param Kind Which body this editor shows.
+     * @param Path The section path, the boilerplate section
+     *        index, or the note index; empty for the abstract.
+     */
+    void SetBodyParent(BodyParentKind Kind, const QString& Path);
+
+    /**
+     * @brief True when the XML tab is showing the full document (Bug 447).
+     *
+     * The choice is shared by every text editor pane: switching
+     * sections, or switching between the section, abstract,
+     * note, and boilerplate editors, does not reset it.
+     * @return True when the full-document view is on.
+     */
+    bool IsFullDocumentView() const;
+
+    /**
+     * @brief Resets the shared full-document view to off (Bug 447).
+     *
+     * The owner calls this when a different document is opened,
+     * so a new document starts in the per-section view. Each
+     * pane's checkbox follows on its next refresh.
+     */
+    static void ResetFullDocumentView();
+
+    /**
+     * @brief Brings this pane's checkboxes in line with the shared view (Bugs 447, 449).
+     *
+     * The "View full document" box follows the shared state.
+     * The Edit XML box is no longer forced by the full view:
+     * the full document can be edited, so the box stays live in
+     * both views and is disabled only while the draft is locked
+     * read-only (Bug 436). The pane follows the Edit XML box.
+     */
+    void SyncFullDocumentCheck();
 
     /**
      * @brief Sets the preserved nodes the XML tab shows.
@@ -544,28 +709,64 @@ public:
     void SetAllowSubsections(bool Allow);
 
     /**
-     * @brief Applies the XML tab's edited XML, if any (Bug 520).
+     * @brief Sets the owner hook that validates edited XML text (Bug 449).
      *
-     * When the Read-only box is unchecked and the pane text has
-     * changed, the text is re-parsed and the section's body
-     * nodes are rebuilt from it; pasted <section> nodes go to
-     * the owner through SubsectionsPasted. When the box is
-     * checked, or the text is unchanged, there is nothing to
-     * apply and this returns true. On a parse error the error
-     * is shown, the box stays unchecked, the edited text stays
-     * in the pane, and the model is untouched, so a bad paste
-     * cannot corrupt the document or silently drop edits.
+     * The editor never validates itself: the owner owns the
+     * schema path and the Validate dialog, so validation runs
+     * there, synchronously. The hook takes the candidate text
+     * and whether it is the whole document (its line numbers
+     * are the pane's own) or a per-section splice (its line
+     * numbers are for the whole document). May be empty, in
+     * which case the edit applies parse-only, as before.
+     * @param Validate The hook, or empty.
+     */
+    void SetXmlValidateText(
+        std::function<DocValidationResult(const QString&, bool)> Validate);
+
+    /**
+     * @brief Sets the owner hook that reloads the whole document (Bug 449).
+     *
+     * The editor never replaces the document itself: the owner
+     * owns the document, the outline, and the other editors, so
+     * a full-document edit reloads there, synchronously. The
+     * hook takes the edited whole-document text and receives the
+     * parse reason on failure; an empty reason means the
+     * Validate dialog already showed the schema errors. May be
+     * empty, in which case a full-document edit is refused.
+     * @param Apply The hook, or empty.
+     */
+    void SetXmlApplyFullDocument(
+        std::function<bool(const QString&, QString&)> Apply);
+
+    /**
+     * @brief Applies the XML tab's edited XML, if any (Bugs 520, 449).
+     *
+     * When the Edit XML box is checked and the pane text has
+     * changed, the text is re-parsed and validated against the
+     * v3 schema before anything is applied. In the per-section
+     * view the section's body nodes are rebuilt from it (a
+     * splice of the edited body into the whole document is
+     * validated first); pasted <section> nodes go to the owner
+     * through SubsectionsPasted. In the full-document view the
+     * whole document is reloaded from the edited text. When the
+     * box is unchecked, or the text is unchanged, there is
+     * nothing to apply and this returns true. On a parse or
+     * validation error the error is shown, the box stays
+     * checked, the edited text stays in the pane, and the model
+     * is untouched, so a bad paste cannot corrupt the document
+     * or silently drop edits.
      * @return True when there was nothing to apply or the
-     *         edits applied; false on a parse error (or when
-     *         sections were pasted where they are not allowed).
+     *         edits applied; false on a parse or validation
+     *         error (or when sections were pasted where they
+     *         are not allowed).
      */
     bool ApplyXmlEdits();
 
     /**
      * @brief True when the XML tab holds edits that have not
-     *        been applied yet (Bug 520).
+     *        been applied yet (Bugs 520, 449).
      *
-     * The Read-only box is unchecked and the pane text has
+     * The Edit XML box is checked and the pane text has
      * changed since it was last applied or refreshed.
      * @return True when edits are pending.
      */
@@ -575,6 +776,22 @@ public:
      * @brief Clears both tabs, freeing the editor-owned node copies.
      */
     void Clear();
+
+    /**
+     * @brief Locks or unlocks the editor for a published draft (Bugs 436, 449).
+     *
+     * Locking sets the Text tab read-only, disables the list and
+     * Blocks buttons, and forces the XML tab read-only with its
+     * Edit XML box unchecked and disabled, so the XML cannot be
+     * opened for editing while the draft is locked. The figure
+     * version picker and the markers checkbox stay live:
+     * switching the artwork version shown and showing the
+     * markers are viewing, not editing. The context menu drops
+     * its editing actions while locked, and the key filter lets
+     * the read-only edit handle keys itself.
+     * @param ReadOnly True to lock, false to unlock.
+     */
+    void SetReadOnly(bool ReadOnly);
 
     /**
      * @brief The number of text blocks currently in the Text tab.
@@ -689,6 +906,95 @@ public:
     QString SelectedText() const;
 
     /**
+     * @brief Finds the next occurrence of text after the cursor (Bug 592).
+     *
+     * Plain-text, case-insensitive; the match is selected and
+     * scrolled into view. From a selection the search starts
+     * after the selection, so repeated finds walk forward
+     * through the matches.
+     * @param Text The text to find; empty finds nothing.
+     * @return True when a match was found and selected.
+     */
+    bool FindNext(const QString& Text);
+
+    /**
+     * @brief Finds the previous occurrence of text before the cursor (Bug 592).
+     *
+     * Plain-text, case-insensitive; the match is selected and
+     * scrolled into view. From a selection the search starts
+     * before the selection, so repeated finds walk backward
+     * through the matches.
+     * @param Text The text to find; empty finds nothing.
+     * @return True when a match was found and selected.
+     */
+    bool FindPrevious(const QString& Text);
+
+    /**
+     * @brief Finds the first occurrence of text in the document (Bug 592).
+     *
+     * Plain-text, case-insensitive; the match is selected and
+     * scrolled into view. The cursor moves to the start first,
+     * so the search covers the whole document.
+     * @param Text The text to find; empty finds nothing.
+     * @return True when a match was found and selected.
+     */
+    bool FindFirst(const QString& Text);
+
+    /**
+     * @brief Finds the last occurrence of text in the document (Bug 592).
+     *
+     * Plain-text, case-insensitive; the match is selected and
+     * scrolled into view. The cursor moves to the end first,
+     * so the search covers the whole document.
+     * @param Text The text to find; empty finds nothing.
+     * @return True when a match was found and selected.
+     */
+    bool FindLast(const QString& Text);
+
+    /**
+     * @brief The cursor position, as a character offset from the start (Bug 592).
+     * @return The cursor position.
+     */
+    int CursorPosition() const;
+
+    /**
+     * @brief Moves the cursor to a position in the document (Bug 428).
+     *
+     * The position is clamped to the document, so a position
+     * saved before a rebuild still lands inside the rebuilt
+     * text. The selection is cleared: the cursor is a caret,
+     * not a range.
+     * @param Position The character offset to move the cursor to.
+     */
+    void SetCursorPosition(int Position);
+
+    /**
+     * @brief Gives keyboard focus to the text pane (Bug 592).
+     *
+     * Closing the Find bar returns focus here, so typing
+     * continues in the text where the user left it.
+     */
+    void FocusTextEdit();
+
+    /**
+     * @brief Sets the display font of the text pane and the XML
+     *        tab to the application font (Bug 451).
+     *
+     * The document default font is a snapshot taken when the
+     * document was created: QApplication::setFont does not move
+     * it (harness-proven), so the pane's text would stay at the
+     * old size without this call. The character formats in the
+     * pane carry no point size, so they take their size from
+     * this default font; code keeps its Courier New family
+     * because its format sets the family explicitly. Setting
+     * the default font fires no text signal and does not mark
+     * the document modified, so it never dirties the draft
+     * (harness-proven).
+     * @param Font The application font to display with.
+     */
+    void SetDisplayFont(const QFont& Font);
+
+    /**
      * @brief Makes the option markers match the document and the
      *        show-markers setting (Bug 420).
      *
@@ -763,6 +1069,16 @@ signals:
     void TextChanged();
 
     /**
+     * @brief Sent when the editor has a message for the status bar.
+     *
+     * The editor never touches the status bar itself; the owner
+     * shows the message. Used for confirmations that are not
+     * errors, such as a generated SVG version (Bug 419).
+     * @param Message The message to show.
+     */
+    void StatusMessageRequested(const QString& Message);
+
+    /**
      * @brief Sent when Ctrl+click follows a reference (Bug 529).
      *
      * A plain click only places the cursor; Ctrl+click on a
@@ -787,9 +1103,10 @@ signals:
      * calls InsertXrefMarker with the anchor to cite, or asks the
      * form and calls InsertXref for an internal section.
      * @param Action NewReferenceAction, InternalReferenceAction,
-     *        or InternalSectionXrefAction.
+     *        InternalSectionXrefAction, or CiteExternalByAnchorAction.
      * @param Target The internal target element, for the internal actions.
-     * @param Anchor The reference anchor, for NewReferenceAction.
+     * @param Anchor The reference anchor, for NewReferenceAction and
+     *        CiteExternalByAnchorAction.
      * @param ListName The nested list name, for NewReferenceAction.
      */
     void MakeReferenceRequested(int Action, xmlNodePtr Target,
@@ -904,6 +1221,16 @@ signals:
      */
     void SubsectionsPasted(const QVector<xmlNodePtr>& Sections);
 
+    /**
+     * @brief Sent when the XML tab's Edit XML box is checked on (Bug 449).
+     *
+     * The owner saves the draft first, so aborting the edit
+     * returns to the saved state and no unsaved model work is
+     * at risk when the edit reloads the document. The save is
+     * best-effort: the editor enters edit mode either way.
+     */
+    void EditXmlRequested();
+
 private slots:
     /**
      * @brief Refreshes the XML tab and reports the change.
@@ -917,16 +1244,37 @@ private slots:
     void OnTabChanged(int Index);
 
     /**
-     * @brief Applies or opens the XML tab for editing (Bug 520).
+     * @brief Applies or opens the XML tab for editing (Bugs 520, 449).
      *
-     * Unchecking Read-only makes the XML pane editable and shows
-     * only the body nodes (preserved content is kept but hidden
-     * while editing). Re-checking it applies the edits: the pane
-     * text is re-parsed and the body nodes rebuilt. On a parse
-     * error the box stays unchecked so the XML can be fixed.
-     * @param Checked True when Read-only is checked.
+     * Checking Edit XML first asks the owner to save the draft
+     * (EditXmlRequested), then makes the pane editable: in the
+     * per-section view it shows only the body nodes (preserved
+     * content is kept but hidden while editing), and in the
+     * full-document view the whole document stays showing, with
+     * the cursor and scroll kept. Unchecking it applies the
+     * edits: the pane text is validated against the v3 schema
+     * and the body nodes rebuilt (per-section view) or the whole
+     * document reloaded (full-document view). On a parse or
+     * validation error the box stays checked so the XML can be
+     * fixed.
+     * @param Editing True when Edit XML is checked.
      */
-    void OnXmlReadOnlyToggled(bool Checked);
+    void OnXmlEditToggled(bool Editing);
+
+    /**
+     * @brief Switches the XML tab between the section and the full document (Bug 447).
+     *
+     * Checking the box shows the whole document, from the model
+     * with the live body folded in (Bug 449: the full document
+     * can be edited, so the Edit XML box stays live in the full
+     * view). Pending XML edits are applied first, so they are
+     * not lost when the pane is rewritten; on a parse or
+     * validation error the box stays as it was and the user
+     * stays in the current view to fix the XML. Unchecking it
+     * returns to the per-section view.
+     * @param Checked True when the full document is to show.
+     */
+    void OnXmlFullDocumentToggled(bool Checked);
 
     /**
      * @brief Notes that the editable XML pane text changed (Bug 520).
@@ -962,8 +1310,39 @@ private slots:
 private:
     /**
      * @brief Rewrites the XML tab from the current paragraphs.
+     *
+     * Bug 447: when the full-document view is on, the pane shows
+     * the whole document, from the model with the live body
+     * folded in, instead of only this section or abstract.
      */
     void RefreshXmlTab();
+
+    /**
+     * @brief Applies the XML tab's edited whole document, if any (Bug 449).
+     *
+     * The full-document half of ApplyXmlEdits: the pane text is
+     * handed to the owner hook, which parses and validates it
+     * and reloads the document from it. A parse error shows the
+     * XML error box; a schema failure already showed the
+     * Validate dialog, so no second box pops. On success the
+     * box is unchecked and the pane is read-only again, showing
+     * the reloaded document. The model is untouched on any
+     * failure.
+     * @return True when the edits applied; false on a parse or
+     *         validation error, or when the owner hook is missing.
+     */
+    bool ApplyFullDocumentEdits();
+
+    /**
+     * @brief The section, abstract, or note this editor is showing (Bug 447).
+     *
+     * The stored kind and path are resolved against the live
+     * document on every call, so the returned node is always
+     * from the current tree, or nullptr when this editor has
+     * not been filled or the parent is gone.
+     * @return The parent node, borrowed, or nullptr.
+     */
+    xmlNodePtr BodyParentNode() const;
 
     /**
      * @brief Frees the owned body and preserved nodes and clears
@@ -1871,6 +2250,21 @@ private:
     void StopFigure();
 
     /**
+     * @brief Exits the block the cursor is in: the block stays,
+     *        and the cursor moves to a plain paragraph after it.
+     *
+     * The Blocks menu's Blocks item, and the Blocks button
+     * pressed in a table or a list, call this. It finds the
+     * last block of the run the cursor is in - a sourcecode
+     * element, a figure region, an aside or blockquote, a
+     * list, or a table frame - and lands the cursor in the
+     * plain paragraph after it, making one when there is none.
+     * A selection exits from its end. Nothing happens when
+     * the cursor itself sits in plain text.
+     */
+    void ExitBlock();
+
+    /**
      * @brief Shows on the list and Blocks buttons what the
      *        cursor is in, names the Blocks button for the
      *        kind of block the cursor is in, and fills the version picker
@@ -1893,14 +2287,6 @@ private:
      * @param Name The tag name.
      */
     void WrapSelection(const QString& Name);
-
-    /**
-     * @brief Starts or ends a tag at the cursor, for typing.
-     * @param Name The tag name.
-     * @param Active True when the tag is already active at the
-     *        cursor, so this call ends it.
-     */
-    void ToggleTag(const QString& Name, bool Active);
 
     /**
      * @brief Removes a tag from the selection, or from the run of
@@ -2015,12 +2401,32 @@ private:
     QTextEdit* _TextEdit;
     QPlainTextEdit* _XmlEdit;
     QWidget* _XmlPage;
-    QCheckBox* _XmlReadOnlyCheck;
+    QCheckBox* _XmlEditCheck;
+    QCheckBox* _XmlFullDocumentCheck;
     QLabel* _XmlPreservedNote;
+    // Bug 449: the owner hooks for the Edit XML box, set by the
+    // owner. The editor never validates or reloads itself: the
+    // owner owns the schema path, the Validate dialog, the
+    // document, and the outline. Both run synchronously.
+    std::function<DocValidationResult(const QString&, bool)> _XmlValidateText;
+    std::function<bool(const QString&, QString&)> _XmlApplyFullDocument;
+    // Bug 447: the full-document view is shared by every text
+    // editor pane: switching sections or editors does not reset
+    // it, and opening a different document turns it off.
+    static bool _FullDocumentView;
+    // Bug 447: which body this editor is showing, as a kind and
+    // a path resolved afresh on every refresh (never a stored
+    // tree pointer, which would go stale on a document open).
+    BodyParentKind _BodyParentKind = BodyParentKind::None;
+    QString _BodyParentPath;
     // Bug 520: true while the XML pane holds edits that have
-    // not been applied yet (the Read-only box is unchecked and
-    // the pane text changed).
+    // not been applied yet (the Edit XML box is checked and the
+    // pane text changed).
     bool _XmlDirty = false;
+    // Bug 436: true while the draft is published and this editor
+    // is locked read-only. The key filter, the context menu,
+    // the block buttons, and the XML Edit XML box all read it.
+    bool _ReadOnly = false;
     // Bug 520: true for the section body editor, which may
     // take pasted <section> nodes as subsections; false for
     // the abstract and the settings note.
@@ -2030,6 +2436,7 @@ private:
     QPushButton* _BulletedButton;
     QPushButton* _NumberedButton;
     QPushButton* _DefinitionButton;
+    QAction* _ExitBlockAction;
     QToolButton* _BlocksButton;
     QComboBox* _VersionPicker;
     QCheckBox* _ShowMarkersCheck;

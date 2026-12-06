@@ -83,6 +83,26 @@ struct DocCommentItem
 };
 
 /**
+ * @brief The published marker carried by a published draft (Bug 436).
+ *
+ * A published draft holds one XML comment as the first child of
+ * <rfc>, whose text names the authors and editors at publish
+ * time, the publish date, and the tool versions. The marker is
+ * how the editor knows a draft was published, and what it was
+ * published as. Authors are the <author> elements of <front>
+ * without role="editor", editors are the ones with role="editor",
+ * each in file order.
+ */
+struct DocPublishedInfo
+{
+    QStringList Authors;       /**< Fullnames, file order, role != editor. */
+    QStringList Editors;       /**< Fullnames, file order, role == editor. */
+    QString Date;              /**< ISO 8601 with numeric UTC offset. */
+    QString DocEditorVersion;  /**< e.g. "1.2.0". */
+    QString Xml2rfcVersion;    /**< e.g. "3.35.0", or "unknown". */
+};
+
+/**
  * @brief The whole draft document the editor works with.
  *
  * The document IS a libxml2 tree: the draft name, the front matter
@@ -315,6 +335,105 @@ public:
     void RemoveAuthorNode(int Index);
 
     /**
+     * @brief True when text is a published-marker comment (Bug 436).
+     *
+     * The first line, after trimming leading whitespace, must
+     * be exactly "InternetDraftsEditor-Published:". An author's
+     * ordinary comment never starts with that line, so it is
+     * never mistaken for the marker.
+     * @param Text The comment text, without the <!-- --> marks.
+     * @return True when the text is a published marker.
+     */
+    static bool IsPublishedMarkerText(const QString& Text);
+
+    /**
+     * @brief Reads a published-marker comment into its fields (Bug 436).
+     *
+     * The lines after the first are key=value, one per line.
+     * Known keys are authors, editors, date, doceditor, and
+     * xml2rfc; unknown keys are ignored, so the format stays
+     * open-ended. The authors and editors values are the
+     * fullnames joined with "; ". On failure Info is left
+     * untouched.
+     * @param Text The comment text, without the <!-- --> marks.
+     * @param Info The parsed fields, on success.
+     * @return True when the text is a published marker.
+     */
+    static bool ParsePublishedMarker(const QString& Text,
+                                     DocPublishedInfo& Info);
+
+    /**
+     * @brief Builds the text of a published-marker comment (Bug 436).
+     *
+     * The text is the marker first line followed by one
+     * key=value line per field, in the order authors, editors,
+     * date, doceditor, xml2rfc. Both name lines are always
+     * written; editors is empty when there are no editors. An
+     * empty Date takes the current local date-time with its
+     * numeric UTC offset, an empty DocEditorVersion takes the
+     * application version, and an empty Xml2rfcVersion takes
+     * "unknown". A value never contains "--", which XML forbids
+     * inside a comment: any "--" in a value is collapsed to a
+     * single "-".
+     * @param Info The fields to write.
+     * @return The comment text, without the <!-- --> marks.
+     */
+    static QString BuildPublishedMarkerText(const DocPublishedInfo& Info);
+
+    /**
+     * @brief True when the document holds a published marker (Bug 436).
+     *
+     * The marker is a comment child of <rfc> whose text is a
+     * published marker; it is normally the first child, and it
+     * is found wherever it sits directly under <rfc>.
+     * @return True when a published marker is present.
+     */
+    bool HasPublishedMarker() const;
+
+    /**
+     * @brief Reads the document's published marker (Bug 436).
+     * @param Info The marker fields, on success.
+     * @return True when a marker is present; false leaves Info untouched.
+     */
+    bool PublishedMarkerInfo(DocPublishedInfo& Info) const;
+
+    /**
+     * @brief Adds the published marker as the first child of <rfc> (Bug 436).
+     *
+     * The comment goes before the first non-whitespace child
+     * of <rfc>, so it stays ahead of <front>. Refuses when a
+     * marker is already present, so the marker is never
+     * duplicated, and when there is no <rfc> element.
+     * @param Info The fields to write.
+     * @return True when the marker was added.
+     */
+    bool AddPublishedMarker(const DocPublishedInfo& Info);
+
+    /**
+     * @brief Removes the document's published marker (Bug 436).
+     * @return True when a marker was removed; false when absent.
+     */
+    bool RemovePublishedMarker();
+
+    /**
+     * @brief The fullnames of the <front> authors who are not editors (Bug 436).
+     *
+     * Every <author> without role="editor", in file order. An
+     * author with no fullname contributes nothing.
+     * @return The author fullnames.
+     */
+    QStringList FrontAuthorFullnames() const;
+
+    /**
+     * @brief The fullnames of the <front> authors who are editors (Bug 436).
+     *
+     * Every <author> with role="editor", in file order. An
+     * editor with no fullname contributes nothing.
+     * @return The editor fullnames.
+     */
+    QStringList FrontEditorFullnames() const;
+
+    /**
      * @brief The <note> children of <front>, borrowed, file order.
      * @return The note nodes.
      */
@@ -457,6 +576,25 @@ public:
      * @return The editable body nodes.
      */
     static QVector<xmlNodePtr> BodyNodes(xmlNodePtr Parent);
+
+    /**
+     * @brief The plain text of a section's body, as the section
+     *        editor shows it (Bug 592).
+     *
+     * One block per body node, in file order, joined with
+     * newlines: paragraphs and list items as their runs, a
+     * table as its caption and cells, a figure as its caption
+     * and artwork lines, sourcecode as its literal text, and
+     * comments as their marker text. Empty cross-references
+     * show as their bracketed targets, the way the editor
+     * shows them, so a search over this text agrees with a
+     * search over the editor's text on whether a term is
+     * present. Section titles are not included: a title is
+     * not body text.
+     * @param Section The section, borrowed; null gives empty text.
+     * @return The body text.
+     */
+    QString SectionBodyText(xmlNodePtr Section) const;
 
     /**
      * @brief The preserved body child nodes of a section, abstract,
@@ -715,7 +853,9 @@ public:
      * @brief The anchor an included reference carries, from its href.
      *
      * A bibxml href for an RFC names the anchor: reference.RFC.4324.xml
-     * carries RFC4324. Any other href gives its file name without the
+     * carries RFC4324. A bibxml3 href for a draft names it without
+     * the draft- prefix or the version: reference.I-D.draft-ietf-foo-13.xml
+     * carries I-D.ietf-foo. Any other href gives its file name without the
      * extension, which is the best the editor can tell.
      * @param Href The xi:include href.
      * @return The anchor, or empty when the href names none.
@@ -1085,6 +1225,41 @@ public:
                   bool AddAidComment) const;
 
     /**
+     * @brief The full document XML, with one body's live nodes folded in (Bug 447).
+     *
+     * The whole document is serialised exactly as WriteXml
+     * writes it (the XML declaration, the document-level
+     * content, the <rfc> element, front, middle, and back), from
+     * a deep copy of the tree, so viewing never modifies the
+     * document and never marks it changed. The live editable and
+     * preserved nodes replace the stored body of Parent in the
+     * copy, so the full view shows the current section's
+     * unapplied edits the same way the per-section XML tab does:
+     * the text pane is read live, and the model copy is one
+     * keystroke behind it until the owner syncs. The live nodes
+     * are borrowed and copied, never adopted or freed. No aid
+     * comment is added for the view: one already in the file
+     * shows as stored, and none is invented. The write defaults
+     * are not applied either: the view shows the model as it
+     * stands, not what a save would write.
+     * @param Parent The section, abstract, or note whose body the
+     *        live nodes replace, borrowed from this document;
+     *        null gives the stored document as it stands.
+     * @param LiveEditable The live editable body nodes, borrowed.
+     * @param LivePreserved The live preserved body items, borrowed.
+     * @param LiveSections The live pasted <section> nodes, borrowed
+     *        (Bug 449): they are appended as children of the copy
+     *        parent after the body is rebuilt, the same placement
+     *        as pasting subsections into the document, so a
+     *        validation of the spliced candidate sees them.
+     * @return The full XML text, empty when there is no document.
+     */
+    QString FullDocumentXml(xmlNodePtr Parent,
+                            const QVector<xmlNodePtr>& LiveEditable,
+                            const QVector<DocPreservedItem>& LivePreserved,
+                            const QVector<xmlNodePtr>& LiveSections = {}) const;
+
+    /**
      * @brief Reads a draft XML file into this document.
      *
      * The modeled subset is carried over as tree nodes, and
@@ -1099,6 +1274,24 @@ public:
      * @return True when the file was read.
      */
     bool ReadXml(const QString& Path, QString& Error);
+
+    /**
+     * @brief Reads a draft XML text into this document (Bug 449).
+     *
+     * The same read as ReadXml, but the document comes from a
+     * string in memory instead of a file, so an edited XML tab
+     * can be loaded into a throwaway document and checked before
+     * it replaces the open one. The text is parsed with
+     * xmlReadMemory under the same flags as the file form, and
+     * the post-parse body is the shared one: the root must be
+     * <rfc>, the aid comment is noted, and the structural pass
+     * runs, so HadSkippedContent and SkippedDetails behave
+     * exactly as on a file open.
+     * @param XmlText The XML text to read.
+     * @param Error Set to the reason when reading fails.
+     * @return True when the text was read.
+     */
+    bool ReadXmlText(const QString& XmlText, QString& Error);
 
     /**
      * @brief Builds the starting document for a new draft.
@@ -1354,6 +1547,21 @@ private:
      * @param Document The tree to take ownership of, or nullptr.
      */
     void ResetDocument(xmlDocPtr Document);
+
+    /**
+     * @brief Adopts a parsed tree as this document, after the structural pass (Bug 449).
+     *
+     * The shared post-parse body of ReadXml and ReadXmlText: the
+     * root must be <rfc>, the aid comment at the top is noted,
+     * and the structural pass runs, so content the reader cannot
+     * keep is named in HadSkippedContent and SkippedDetails.
+     * On success this document owns the tree. On failure the
+     * caller still owns it and must free it.
+     * @param Parsed The parsed tree; borrowed, adopted on success.
+     * @param Error Set to the reason when reading fails.
+     * @return True when the tree was adopted.
+     */
+    bool ReadParsedDocument(xmlDocPtr Parsed, QString& Error);
 
     /** @brief The owned libxml2 document, or nullptr when empty. */
     xmlDocPtr _Document = nullptr;

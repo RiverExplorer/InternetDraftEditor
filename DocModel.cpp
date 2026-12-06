@@ -31,6 +31,7 @@
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDate>
+#include <QDateTime>
 #include <QFile>
 #include <QRegularExpression>
 #include <QSet>
@@ -1454,6 +1455,474 @@ QVector<xmlNodePtr> DocDocument::BodyNodes(xmlNodePtr Parent)
     return Nodes;
 }
 
+/**
+ * @brief True when a node is a list element (Bug 592).
+ * @param Node The node; null is not a list.
+ * @return True for <dl>, <ul>, and <ol>.
+ */
+static bool SectionTextIsList(xmlNodePtr Node)
+{
+    return Node != nullptr && Node->type == XML_ELEMENT_NODE &&
+        (DocDocument::NodeNameEquals(Node, "dl") ||
+         DocDocument::NodeNameEquals(Node, "ul") ||
+         DocDocument::NodeNameEquals(Node, "ol"));
+}
+
+/**
+ * @brief The text one childless element shows in the editor (Bug 592).
+ *
+ * Mirrors the editor's marker text: a line break shows its
+ * glyph, a vertical space its glyph plus the blank-line
+ * count, an empty cross-reference its bracketed target (or
+ * its display name when one is mapped), a relative reference
+ * its section and target, an external link its address, an
+ * index entry its glyph, and anything else its item
+ * attribute, or the placeholder glyph when it has none.
+ * @param Node The childless element, borrowed.
+ * @param Document The document, for display names; null shows
+ *        the raw target.
+ * @return The marker text.
+ */
+static QString SectionTextMarker(xmlNodePtr Node,
+                                 const DocDocument* Document)
+{
+    if (Node == nullptr || Node->name == nullptr) {
+        return QString();
+    }
+    QString Name = QString::fromUtf8(
+        reinterpret_cast<const char*>(Node->name));
+    if (Name == QLatin1String("br")) {
+        return QString(QChar(0x23CE));
+    }
+    if (Name == QLatin1String("vspace")) {
+        QString Lines = DocDocument::NodeAttribute(Node, "blankLines");
+        if (Lines.isEmpty()) {
+            Lines = QStringLiteral("0");
+        }
+        return QString(QChar(0x2195)) + Lines;
+    }
+    if (Name == QLatin1String("xref")) {
+        QString Target = DocDocument::NodeAttribute(Node, "target");
+        if (Target.isEmpty()) {
+            return QString(QChar(0xFFFD));
+        }
+        QString Format = DocDocument::NodeAttribute(Node, "format");
+        if (Format == QLatin1String("counter")) {
+            return QStringLiteral("[") + Target + QStringLiteral("]");
+        }
+        QString Section = DocDocument::NodeAttribute(Node, "section");
+        if (!Section.isEmpty()) {
+            QString SectionFormat =
+                DocDocument::NodeAttribute(Node, "sectionFormat");
+            if (SectionFormat == QLatin1String("bare")) {
+                return QStringLiteral("Section ") + Section;
+            }
+            return QStringLiteral("Section ") + Section +
+                QStringLiteral(" of [") + Target + QStringLiteral("]");
+        }
+        QString Shown = Target;
+        if ((Format.isEmpty() || Format == QLatin1String("default")) &&
+            Document != nullptr) {
+            QString Display = Document->DisplayNameForAnchor(Target);
+            if (!Display.isEmpty()) {
+                Shown = Display;
+            }
+        }
+        return QStringLiteral("[") + Shown + QStringLiteral("]");
+    }
+    if (Name == QLatin1String("relref")) {
+        QString Target = DocDocument::NodeAttribute(Node, "target");
+        QString Section = DocDocument::NodeAttribute(Node, "section");
+        if (Target.isEmpty() || Section.isEmpty()) {
+            return QString(QChar(0xFFFD));
+        }
+        QString DisplayFormat =
+            DocDocument::NodeAttribute(Node, "displayFormat");
+        if (DisplayFormat == QLatin1String("comma")) {
+            return QStringLiteral("[") + Target +
+                QStringLiteral("], Section ") + Section;
+        }
+        if (DisplayFormat == QLatin1String("parens")) {
+            return QStringLiteral("[") + Target +
+                QStringLiteral("] (Section ") + Section +
+                QStringLiteral(")");
+        }
+        if (DisplayFormat == QLatin1String("bare")) {
+            return QStringLiteral("Section ") + Section;
+        }
+        return QStringLiteral("Section ") + Section +
+            QStringLiteral(" of [") + Target + QStringLiteral("]");
+    }
+    if (Name == QLatin1String("eref")) {
+        QString Target = DocDocument::NodeAttribute(Node, "target");
+        if (Target.isEmpty()) {
+            return QString(QChar(0xFFFD));
+        }
+        if (DocDocument::NodeAttribute(Node, "brackets") ==
+            QLatin1String("angle")) {
+            return QStringLiteral("<") + Target + QStringLiteral(">");
+        }
+        return Target;
+    }
+    if (Name == QLatin1String("iref")) {
+        return QString(QChar(0x24D8));
+    }
+    QString Item = DocDocument::NodeAttribute(Node, "item");
+    Item.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    Item.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    return Item.isEmpty() ? QString(QChar(0xFFFD)) : Item;
+}
+
+/**
+ * @brief The runs text of a node's children, as the editor shows it (Bug 592).
+ *
+ * Mirrors how the editor inserts runs: file line wraps
+ * collapse to one space, a bare newline stays a soft break
+ * (U+2028), comments show as their marker text, childless
+ * elements show as their marker text, and a list nested in
+ * the runs shows its items inline, one after another with a
+ * space between them. Formatting tags add nothing: bold,
+ * italic, and the rest change how the words look, not the
+ * words themselves.
+ * @param Node The node whose children are read, borrowed.
+ * @param Document The document, for display names; null shows
+ *        raw targets.
+ * @return The runs text.
+ */
+static QString SectionTextRuns(xmlNodePtr Node,
+                               const DocDocument* Document)
+{
+    QString Text;
+    if (Node == nullptr) {
+        return Text;
+    }
+    for (xmlNodePtr Child = Node->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type == XML_TEXT_NODE ||
+            Child->type == XML_CDATA_SECTION_NODE) {
+            QString Shown = DocDocument::NodeText(Child);
+            Shown.replace(QStringLiteral("\r\n"), QLatin1String("\n"));
+            Shown.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+            Shown.replace(
+                QRegularExpression(QStringLiteral("[ \\t]*\\n[ \\t]+")),
+                QStringLiteral(" "));
+            Shown.replace(QLatin1Char('\n'), QChar(0x2028));
+            Text += Shown;
+        } else if (Child->type == XML_COMMENT_NODE) {
+            QString Shown = DocDocument::NodeText(Child);
+            Shown.replace(QLatin1Char('\n'), QLatin1Char(' '));
+            Shown.replace(QLatin1Char('\r'), QLatin1Char(' '));
+            Text += QStringLiteral("<!--") + Shown + QStringLiteral("-->");
+        } else if (Child->type != XML_ELEMENT_NODE) {
+            continue;
+        } else if (DocDocument::NodeNameEquals(Child, "br") ||
+                   DocDocument::NodeNameEquals(Child, "vspace") ||
+                   DocDocument::NodeNameEquals(Child, "iref") ||
+                   (Child->children == nullptr &&
+                    !SectionTextIsList(Child))) {
+            Text += SectionTextMarker(Child, Document);
+        } else if (SectionTextIsList(Child)) {
+            for (xmlNodePtr Item = Child->children; Item != nullptr;
+                 Item = Item->next) {
+                if (Item->type != XML_ELEMENT_NODE) {
+                    continue;
+                }
+                bool HasT = false;
+                for (xmlNodePtr Part = Item->children; Part != nullptr;
+                     Part = Part->next) {
+                    if (Part->type == XML_ELEMENT_NODE &&
+                        DocDocument::NodeNameEquals(Part, "t")) {
+                        HasT = true;
+                        Text += SectionTextRuns(Part, Document);
+                    }
+                }
+                if (!HasT) {
+                    Text += SectionTextRuns(Item, Document);
+                }
+                Text += QLatin1Char(' ');
+            }
+        } else {
+            Text += SectionTextRuns(Child, Document);
+        }
+    }
+    return Text;
+}
+
+/**
+ * @brief The text of a list node, one block per item (Bug 592).
+ *
+ * Each item is a block: its <t> children in order, or its
+ * runs when it holds none. Blank lines between items stay
+ * blank blocks, the way the editor shows them.
+ * @param ListNode The <dl>, <ul>, or <ol>, borrowed.
+ * @param Document The document, for display names; null shows
+ *        raw targets.
+ * @return The list text, blocks joined with newlines.
+ */
+static QString SectionTextList(xmlNodePtr ListNode,
+                               const DocDocument* Document)
+{
+    QStringList Blocks;
+    for (xmlNodePtr Child = ListNode->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type == XML_TEXT_NODE ||
+            Child->type == XML_CDATA_SECTION_NODE) {
+            QString Text = DocDocument::NodeText(Child);
+            if (!Text.trimmed().isEmpty()) {
+                continue;
+            }
+            int Newlines = Text.count(QLatin1Char('\n'));
+            int Blanks = Newlines > 1 ? Newlines - 1 : 0;
+            for (int i = 0; i < Blanks; ++i) {
+                Blocks.append(QString());
+            }
+            continue;
+        }
+        if (Child->type != XML_ELEMENT_NODE) {
+            continue;
+        }
+        bool IsItem = DocDocument::NodeNameEquals(Child, "dt") ||
+                      DocDocument::NodeNameEquals(Child, "dd") ||
+                      DocDocument::NodeNameEquals(Child, "li");
+        if (!IsItem) {
+            continue;
+        }
+        bool HasT = false;
+        for (xmlNodePtr Part = Child->children; Part != nullptr;
+             Part = Part->next) {
+            if (Part->type == XML_ELEMENT_NODE &&
+                DocDocument::NodeNameEquals(Part, "t")) {
+                HasT = true;
+                Blocks.append(SectionTextRuns(Part, Document));
+            }
+        }
+        if (!HasT) {
+            Blocks.append(SectionTextRuns(Child, Document));
+        }
+    }
+    return Blocks.join(QLatin1Char('\n'));
+}
+
+/**
+ * @brief The tab-joined text of one table row (Bug 592).
+ * @param Row The <tr>, borrowed.
+ * @param Document The document, for display names; null shows
+ *        raw targets.
+ * @return The row text, cells joined with tabs.
+ */
+static QString SectionTextTableRow(xmlNodePtr Row,
+                                   const DocDocument* Document)
+{
+    QStringList Cells;
+    for (xmlNodePtr Cell = Row->children; Cell != nullptr;
+         Cell = Cell->next) {
+        if (Cell->type != XML_ELEMENT_NODE ||
+            (!DocDocument::NodeNameEquals(Cell, "td") &&
+             !DocDocument::NodeNameEquals(Cell, "th"))) {
+            continue;
+        }
+        Cells.append(SectionTextRuns(Cell, Document));
+    }
+    return Cells.join(QLatin1Char('\t'));
+}
+
+/**
+ * @brief The text of a table node: caption, then rows (Bug 592).
+ *
+ * The caption is the first block, then one block per row,
+ * cells joined with tabs, the way the editor's plain text
+ * lays the table out. Row groups are walked in file order.
+ * @param TableNode The <table>, borrowed.
+ * @param Document The document, for display names; null shows
+ *        raw targets.
+ * @return The table text, blocks joined with newlines.
+ */
+static QString SectionTextTable(xmlNodePtr TableNode,
+                                const DocDocument* Document)
+{
+    QStringList Blocks;
+    xmlNodePtr NameNode = DocDocument::ChildElement(TableNode, "name");
+    if (NameNode != nullptr) {
+        Blocks.append(SectionTextRuns(NameNode, Document));
+    }
+    for (xmlNodePtr Part = TableNode->children; Part != nullptr;
+         Part = Part->next) {
+        if (Part->type != XML_ELEMENT_NODE) {
+            continue;
+        }
+        // Rows live in the row groups only, the way the
+        // editor lays the table out: a <tr> straight under
+        // <table> is not rendered, so it adds no text here.
+        if (!DocDocument::NodeNameEquals(Part, "thead") &&
+            !DocDocument::NodeNameEquals(Part, "tbody") &&
+            !DocDocument::NodeNameEquals(Part, "tfoot")) {
+            continue;
+        }
+        for (xmlNodePtr Row = Part->children; Row != nullptr;
+             Row = Row->next) {
+            if (Row->type != XML_ELEMENT_NODE ||
+                !DocDocument::NodeNameEquals(Row, "tr")) {
+                continue;
+            }
+            Blocks.append(SectionTextTableRow(Row, Document));
+        }
+    }
+    return Blocks.join(QLatin1Char('\n'));
+}
+
+/**
+ * @brief True when an <artwork> holds SVG, not text (Bug 592).
+ *
+ * An artwork with an element child is SVG: the editor shows
+ * a placeholder line for it, never its text.
+ * @param Artwork The <artwork>, borrowed; null is not SVG.
+ * @return True when the artwork holds an element child.
+ */
+static bool SectionTextIsSvg(xmlNodePtr Artwork)
+{
+    if (Artwork == nullptr) {
+        return false;
+    }
+    for (xmlNodePtr Child = Artwork->children; Child != nullptr;
+         Child = Child->next) {
+        if (Child->type == XML_ELEMENT_NODE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief The <artwork> version nodes of a figure node, in order (Bug 592).
+ * @param FigureNode The <figure>, <artset>, or <artwork>, borrowed.
+ * @return The version nodes, borrowed. One node, itself, for a
+ *         bare <artwork>.
+ */
+static QVector<xmlNodePtr> SectionTextVersions(xmlNodePtr FigureNode)
+{
+    QVector<xmlNodePtr> Versions;
+    if (FigureNode == nullptr) {
+        return Versions;
+    }
+    if (DocDocument::NodeNameEquals(FigureNode, "artwork")) {
+        Versions.append(FigureNode);
+        return Versions;
+    }
+    xmlNodePtr Artset = DocDocument::ChildElement(FigureNode, "artset");
+    xmlNodePtr Holder = Artset != nullptr ? Artset : FigureNode;
+    for (xmlNodePtr Child :
+         DocDocument::ChildElements(Holder, "artwork")) {
+        Versions.append(Child);
+    }
+    return Versions;
+}
+
+/**
+ * @brief The text of a figure node: caption, then artwork lines (Bug 592).
+ *
+ * A <figure> starts with its caption block. The artwork
+ * shown is the first text version, or the first version when
+ * every version is SVG; an SVG version shows as one
+ * placeholder line. A bare <artwork> or <artset> has no
+ * caption block.
+ * @param FigureNode The <figure>, <artset>, or <artwork>, borrowed.
+ * @param Document The document, for display names; null shows
+ *        raw targets.
+ * @return The figure text, blocks joined with newlines.
+ */
+static QString SectionTextFigure(xmlNodePtr FigureNode,
+                                 const DocDocument* Document)
+{
+    QVector<xmlNodePtr> Versions = SectionTextVersions(FigureNode);
+    if (Versions.isEmpty()) {
+        return QString();
+    }
+    QStringList Blocks;
+    if (DocDocument::NodeNameEquals(FigureNode, "figure")) {
+        xmlNodePtr NameNode = DocDocument::ChildElement(FigureNode, "name");
+        if (NameNode != nullptr) {
+            Blocks.append(SectionTextRuns(NameNode, Document));
+        }
+    }
+    int Visible = 0;
+    for (int i = 0; i < Versions.size(); ++i) {
+        if (!SectionTextIsSvg(Versions[i])) {
+            Visible = i;
+            break;
+        }
+    }
+    xmlNodePtr Shown = Versions[Visible];
+    if (SectionTextIsSvg(Shown)) {
+        Blocks.append(QStringLiteral("[SVG artwork, preserved]"));
+    } else {
+        Blocks.append(DocDocument::NodeText(Shown));
+    }
+    return Blocks.join(QLatin1Char('\n'));
+}
+
+/**
+ * @brief The text of one body node, as the editor shows it (Bug 592).
+ * @param Node The body node, borrowed.
+ * @param Document The document, for display names; null shows
+ *        raw targets.
+ * @return The node text, blocks joined with newlines.
+ */
+static QString SectionTextNode(xmlNodePtr Node,
+                               const DocDocument* Document)
+{
+    if (Node == nullptr) {
+        return QString();
+    }
+    if (Node->type == XML_COMMENT_NODE) {
+        QString CommentText = (Node->content == nullptr)
+            ? QString()
+            : QString::fromUtf8(
+                  reinterpret_cast<const char*>(Node->content));
+        CommentText.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        return QStringLiteral("<!--") + CommentText +
+            QStringLiteral("-->");
+    }
+    if (Node->type != XML_ELEMENT_NODE) {
+        return QString();
+    }
+    if (DocDocument::NodeNameEquals(Node, "figure") ||
+        DocDocument::NodeNameEquals(Node, "artset") ||
+        DocDocument::NodeNameEquals(Node, "artwork")) {
+        return SectionTextFigure(Node, Document);
+    }
+    if (DocDocument::NodeNameEquals(Node, "table")) {
+        return SectionTextTable(Node, Document);
+    }
+    if (SectionTextIsList(Node)) {
+        return SectionTextList(Node, Document);
+    }
+    if (DocDocument::NodeNameEquals(Node, "sourcecode")) {
+        return DocDocument::NodeText(Node);
+    }
+    if (DocDocument::NodeNameEquals(Node, "aside") ||
+        DocDocument::NodeNameEquals(Node, "blockquote")) {
+        QStringList Blocks;
+        for (xmlNodePtr Child = Node->children; Child != nullptr;
+             Child = Child->next) {
+            if (Child->type == XML_ELEMENT_NODE &&
+                DocDocument::NodeNameEquals(Child, "t")) {
+                Blocks.append(SectionTextRuns(Child, Document));
+            }
+        }
+        return Blocks.join(QLatin1Char('\n'));
+    }
+    return SectionTextRuns(Node, Document);
+}
+
+QString DocDocument::SectionBodyText(xmlNodePtr Section) const
+{
+    QStringList Parts;
+    for (xmlNodePtr Node : BodyNodes(Section)) {
+        Parts.append(SectionTextNode(Node, this));
+    }
+    return Parts.join(QLatin1Char('\n'));
+}
+
 QVector<DocPreservedItem> DocDocument::PreservedBodyNodes(xmlNodePtr Parent)
 {
     QVector<DocPreservedItem> Items;
@@ -2476,6 +2945,275 @@ void DocDocument::RemoveAuthorNode(int Index)
     UnlinkAndFreeNode(Nodes.at(Index));
 }
 
+/**
+ * @brief The first line of a text, with surrounding whitespace removed.
+ *
+ * The line ends at the first line feed; a carriage return at
+ * its end is whitespace too, so a comment written with CRLF
+ * line endings still matches.
+ * @param Text The text.
+ * @return The first line, trimmed.
+ */
+static QString FirstTextLine(const QString& Text)
+{
+    QString Line = Text;
+    int Newline = Line.indexOf(QLatin1Char('\n'));
+    if (Newline >= 0) {
+        Line.truncate(Newline);
+    }
+    return Line.trimmed();
+}
+
+/**
+ * @brief A marker value with no "--" left in it (Bug 436).
+ *
+ * XML forbids "--" inside a comment, so every run of two or
+ * more hyphens collapses to one hyphen. The replace runs in a
+ * loop: one pass over three hyphens leaves two behind, so a
+ * single pass is not enough. A name or version carrying "--"
+ * therefore writes back with single hyphens, and the marker
+ * stays well-formed.
+ * @param Value The value to sanitize.
+ * @return The value with no "--" in it.
+ */
+static QString SanitizePublishedMarkerValue(QString Value)
+{
+    while (Value.contains(QStringLiteral("--"))) {
+        Value.replace(QStringLiteral("--"), QStringLiteral("-"));
+    }
+    return Value;
+}
+
+/**
+ * @brief The current local date-time with its numeric UTC offset (Bug 436).
+ *
+ * QDateTime::toString(Qt::ISODate) leaves the offset off local
+ * times, so the offset is built from offsetFromUtc and appended
+ * by hand, giving "2026-12-04T23:45:12-08:00".
+ * @return The date-time with offset.
+ */
+static QString CurrentLocalDateTimeWithOffset()
+{
+    QDateTime Now = QDateTime::currentDateTime();
+    int OffsetSeconds = Now.offsetFromUtc();
+    QChar Sign = OffsetSeconds < 0 ? QLatin1Char('-') : QLatin1Char('+');
+    int OffsetMinutes =
+        (OffsetSeconds < 0 ? -OffsetSeconds : OffsetSeconds) / 60;
+    return Now.toString(QStringLiteral("yyyy-MM-ddTHH:mm:ss")) +
+           QStringLiteral("%1%2:%3")
+               .arg(Sign)
+               .arg(OffsetMinutes / 60, 2, 10, QLatin1Char('0'))
+               .arg(OffsetMinutes % 60, 2, 10, QLatin1Char('0'));
+}
+
+/**
+ * @brief The published-marker comment child of an <rfc> element (Bug 436).
+ *
+ * Scans the direct children for a comment whose text is a
+ * published marker. The marker is normally the first child,
+ * but it is found wherever it sits directly under <rfc>, so a
+ * hand-moved marker still counts as published. A marker nested
+ * deeper, inside <front> for example, is not one: the marker
+ * belongs directly under <rfc>.
+ * @param Rfc The <rfc> element, borrowed.
+ * @return The marker comment, borrowed, or nullptr when absent.
+ */
+static xmlNodePtr PublishedMarkerNode(xmlNodePtr Rfc)
+{
+    if (Rfc == nullptr) {
+        return nullptr;
+    }
+    for (xmlNodePtr Child = Rfc->children; Child != nullptr;
+         Child = Child->next) {
+        if (!IsCommentKind(Child) || Child->content == nullptr) {
+            continue;
+        }
+        QString Text = TextFromXmlChars(
+            reinterpret_cast<const xmlChar*>(Child->content));
+        if (DocDocument::IsPublishedMarkerText(Text)) {
+            return Child;
+        }
+    }
+    return nullptr;
+}
+
+bool DocDocument::IsPublishedMarkerText(const QString& Text)
+{
+    return FirstTextLine(Text) ==
+           QStringLiteral("InternetDraftsEditor-Published:");
+}
+
+bool DocDocument::ParsePublishedMarker(const QString& Text,
+                                       DocPublishedInfo& Info)
+{
+    if (!IsPublishedMarkerText(Text)) {
+        return false;
+    }
+    DocPublishedInfo Parsed;
+    QStringList Lines = Text.split(QLatin1Char('\n'));
+    for (int I = 1; I < Lines.size(); ++I) {
+        QString Line = Lines.at(I).trimmed();
+        int Equals = Line.indexOf(QLatin1Char('='));
+        if (Equals <= 0) {
+            continue;
+        }
+        QString Key = Line.left(Equals).trimmed();
+        QString Value = Line.mid(Equals + 1).trimmed();
+        if (Key == QLatin1String("authors")) {
+            Parsed.Authors.clear();
+            for (const QString& Name : Value.split(QLatin1Char(';'))) {
+                QString Trimmed = Name.trimmed();
+                if (!Trimmed.isEmpty()) {
+                    Parsed.Authors.append(Trimmed);
+                }
+            }
+        } else if (Key == QLatin1String("editors")) {
+            Parsed.Editors.clear();
+            for (const QString& Name : Value.split(QLatin1Char(';'))) {
+                QString Trimmed = Name.trimmed();
+                if (!Trimmed.isEmpty()) {
+                    Parsed.Editors.append(Trimmed);
+                }
+            }
+        } else if (Key == QLatin1String("date")) {
+            Parsed.Date = Value;
+        } else if (Key == QLatin1String("doceditor")) {
+            Parsed.DocEditorVersion = Value;
+        } else if (Key == QLatin1String("xml2rfc")) {
+            Parsed.Xml2rfcVersion = Value;
+        }
+        // Any other key is ignored: the format is open-ended,
+        // so a marker written by a newer tool still reads.
+    }
+    Info = Parsed;
+    return true;
+}
+
+QString DocDocument::BuildPublishedMarkerText(const DocPublishedInfo& Info)
+{
+    QString Date = Info.Date.trimmed();
+    if (Date.isEmpty()) {
+        Date = CurrentLocalDateTimeWithOffset();
+    }
+    QString DocEditorVersion = Info.DocEditorVersion.trimmed();
+    if (DocEditorVersion.isEmpty()) {
+        DocEditorVersion = QCoreApplication::applicationVersion();
+    }
+    QString Xml2rfcVersion = Info.Xml2rfcVersion.trimmed();
+    if (Xml2rfcVersion.isEmpty()) {
+        Xml2rfcVersion = QStringLiteral("unknown");
+    }
+    // The last line is the xml2rfc version, and the name lines
+    // are newline-terminated, so no value can sit directly
+    // before the closing "-->": a value ending in one hyphen
+    // cannot form "--" there, and "--" inside a value is
+    // already collapsed above.
+    QStringList Lines;
+    Lines.append(QStringLiteral("InternetDraftsEditor-Published:"));
+    Lines.append(QStringLiteral("authors=") +
+                 SanitizePublishedMarkerValue(
+                     Info.Authors.join(QStringLiteral("; "))));
+    Lines.append(QStringLiteral("editors=") +
+                 SanitizePublishedMarkerValue(
+                     Info.Editors.join(QStringLiteral("; "))));
+    Lines.append(QStringLiteral("date=") +
+                 SanitizePublishedMarkerValue(Date));
+    Lines.append(QStringLiteral("doceditor=") +
+                 SanitizePublishedMarkerValue(DocEditorVersion));
+    Lines.append(QStringLiteral("xml2rfc=") +
+                 SanitizePublishedMarkerValue(Xml2rfcVersion));
+    return Lines.join(QStringLiteral("\n"));
+}
+
+bool DocDocument::HasPublishedMarker() const
+{
+    return PublishedMarkerNode(RfcNode()) != nullptr;
+}
+
+bool DocDocument::PublishedMarkerInfo(DocPublishedInfo& Info) const
+{
+    xmlNodePtr Marker = PublishedMarkerNode(RfcNode());
+    if (Marker == nullptr || Marker->content == nullptr) {
+        return false;
+    }
+    QString Text = TextFromXmlChars(
+        reinterpret_cast<const xmlChar*>(Marker->content));
+    return ParsePublishedMarker(Text, Info);
+}
+
+bool DocDocument::AddPublishedMarker(const DocPublishedInfo& Info)
+{
+    xmlNodePtr Rfc = RfcNode();
+    if (Rfc == nullptr || PublishedMarkerNode(Rfc) != nullptr) {
+        return false;
+    }
+    QByteArray MarkerUtf8 = Utf8Bytes(BuildPublishedMarkerText(Info));
+    xmlNodePtr Comment = xmlNewComment(
+        reinterpret_cast<const xmlChar*>(MarkerUtf8.constData()));
+    if (Comment == nullptr) {
+        return false;
+    }
+    // The comment goes before the first non-whitespace child,
+    // so it stays ahead of <front> even in a file whose first
+    // child node is the newline indenting <front>.
+    xmlNodePtr First = nullptr;
+    for (xmlNodePtr Child = Rfc->children; Child != nullptr;
+         Child = Child->next) {
+        if (!DocDocument::IsWhitespaceText(Child)) {
+            First = Child;
+            break;
+        }
+    }
+    if (First != nullptr) {
+        xmlAddPrevSibling(First, Comment);
+    } else {
+        xmlAddChild(Rfc, Comment);
+    }
+    return true;
+}
+
+bool DocDocument::RemovePublishedMarker()
+{
+    xmlNodePtr Marker = PublishedMarkerNode(RfcNode());
+    if (Marker == nullptr) {
+        return false;
+    }
+    UnlinkAndFreeNode(Marker);
+    return true;
+}
+
+QStringList DocDocument::FrontAuthorFullnames() const
+{
+    QStringList Names;
+    for (xmlNodePtr Author : AuthorNodes()) {
+        // The role read follows the preserved-content walk: the
+        // role attribute is compared to "editor" exactly.
+        if (AuthorAttribute(Author, "role") == QLatin1String("editor")) {
+            continue;
+        }
+        QString Fullname = AuthorAttribute(Author, "fullname").trimmed();
+        if (!Fullname.isEmpty()) {
+            Names.append(Fullname);
+        }
+    }
+    return Names;
+}
+
+QStringList DocDocument::FrontEditorFullnames() const
+{
+    QStringList Names;
+    for (xmlNodePtr Author : AuthorNodes()) {
+        if (AuthorAttribute(Author, "role") != QLatin1String("editor")) {
+            continue;
+        }
+        QString Fullname = AuthorAttribute(Author, "fullname").trimmed();
+        if (!Fullname.isEmpty()) {
+            Names.append(Fullname);
+        }
+    }
+    return Names;
+}
+
 QVector<xmlNodePtr> DocDocument::NoteNodes() const
 {
     return ChildElements(FrontNode(), "note");
@@ -3100,6 +3838,28 @@ QString DocDocument::ReferenceAnchorFromIncludeHref(const QString& Href)
     QRegularExpressionMatch Match = RfcPattern.match(Base);
     if (Match.hasMatch()) {
         return QStringLiteral("RFC") + Match.captured(1);
+    }
+    // Bug 428: a bibxml3 draft href carries the anchor without the
+    // draft- prefix or the version: reference.I-D.draft-ietf-foo-13.xml
+    // carries I-D.ietf-foo (the fetched file's own anchor). The
+    // draft- form is checked first: the plain I-D form below would
+    // otherwise keep the draft- prefix and the version.
+    QRegularExpression DraftPattern(
+        QStringLiteral("^reference\\.I-D\\.draft-(.+)-(\\d+)\\.xml$"),
+        QRegularExpression::CaseInsensitiveOption);
+    QRegularExpressionMatch DraftMatch = DraftPattern.match(Base);
+    if (DraftMatch.hasMatch()) {
+        return QStringLiteral("I-D.") + DraftMatch.captured(1);
+    }
+    // The same draft written without the draft- prefix (an
+    // unversioned or hand-written href) still loses its version.
+    QRegularExpression DraftPlainPattern(
+        QStringLiteral("^reference\\.I-D\\.(.+)-(\\d+)\\.xml$"),
+        QRegularExpression::CaseInsensitiveOption);
+    QRegularExpressionMatch DraftPlainMatch =
+        DraftPlainPattern.match(Base);
+    if (DraftPlainMatch.hasMatch()) {
+        return QStringLiteral("I-D.") + DraftPlainMatch.captured(1);
     }
     if (Base.endsWith(QStringLiteral(".xml"), Qt::CaseInsensitive)) {
         Base.chop(4);
@@ -6409,6 +7169,16 @@ static void UpdateWriteDefaults(xmlNodePtr Rfc)
     if (Rfc == nullptr) {
         return;
     }
+    // Bug 428: a document holding xi:include nodes must declare
+    // the XInclude namespace on <rfc>, or the writer emits
+    // <xi:include/> with an unbound prefix. The declaration is
+    // added only when an include exists, so a document with none
+    // gains no spurious declaration. This runs for both callers
+    // of the write defaults (WriteXml and LongLiteralLines), so
+    // the saved file and the long-line check agree.
+    if (!DocDocument::DocumentIncludeNodes(Rfc).isEmpty()) {
+        DocDocument::EnsureXIncludeNamespace(Rfc);
+    }
     QString Name = DocDocument::NodeAttribute(Rfc, "docName").trimmed();
     DocDocument::SetNodeAttribute(Rfc, "docName", Name);
     QString Category = DocDocument::NodeAttribute(Rfc, "category").trimmed();
@@ -6606,6 +7376,100 @@ bool DocDocument::WriteXml(const QString& Path, QString& Error,
         return false;
     }
     return true;
+}
+
+/**
+ * @brief The node in a copied tree matching one in the original (Bug 447).
+ *
+ * The copy is a structural clone, so the two trees are walked
+ * in parallel, child for child, and the copy node is returned
+ * when the original node is the wanted one. No stored pointer
+ * into the original tree is ever used against the copy.
+ * @param Original The original node, borrowed.
+ * @param Copy The matching node in the copied tree, borrowed.
+ * @param Wanted The original node to match, borrowed.
+ * @return The matching copy node, or nullptr when absent.
+ */
+static xmlNodePtr CounterpartNode(xmlNodePtr Original, xmlNodePtr Copy,
+                                  xmlNodePtr Wanted)
+{
+    if (Original == nullptr || Copy == nullptr) {
+        return nullptr;
+    }
+    if (Original == Wanted) {
+        return Copy;
+    }
+    xmlNodePtr OriginalChild = Original->children;
+    xmlNodePtr CopyChild = Copy->children;
+    while (OriginalChild != nullptr && CopyChild != nullptr) {
+        xmlNodePtr Found = CounterpartNode(OriginalChild, CopyChild, Wanted);
+        if (Found != nullptr) {
+            return Found;
+        }
+        OriginalChild = OriginalChild->next;
+        CopyChild = CopyChild->next;
+    }
+    return nullptr;
+}
+
+QString DocDocument::FullDocumentXml(xmlNodePtr Parent,
+                                     const QVector<xmlNodePtr>& LiveEditable,
+                                     const QVector<DocPreservedItem>& LivePreserved,
+                                     const QVector<xmlNodePtr>& LiveSections) const
+{
+    xmlNodePtr Rfc = RfcNode();
+    if (Rfc == nullptr) {
+        return QString();
+    }
+    // Bug 447: work on a deep copy, so the substitution below
+    // never touches the stored tree and viewing never modifies
+    // the document or marks it changed.
+    DocDocument Copy(*this);
+    xmlNodePtr CopyRfc = Copy.RfcNode();
+    if (CopyRfc == nullptr) {
+        return QString();
+    }
+    if (Parent != nullptr) {
+        xmlNodePtr CopyParent = CounterpartNode(Rfc, CopyRfc, Parent);
+        if (CopyParent != nullptr) {
+            // The live nodes are borrowed: copy them, so the
+            // caller's nodes stay theirs and RebuildBodyChildren
+            // can adopt the copies into the copied tree.
+            QVector<xmlNodePtr> EditableCopies;
+            for (xmlNodePtr Node : LiveEditable) {
+                xmlNodePtr NodeCopy = CopyNode(Node);
+                if (NodeCopy != nullptr) {
+                    EditableCopies.append(NodeCopy);
+                }
+            }
+            QVector<DocPreservedItem> PreservedCopies;
+            for (const DocPreservedItem& Item : LivePreserved) {
+                xmlNodePtr NodeCopy = CopyNode(Item.Node);
+                if (NodeCopy != nullptr) {
+                    DocPreservedItem ItemCopy;
+                    ItemCopy.AfterNodes = Item.AfterNodes;
+                    ItemCopy.Node = NodeCopy;
+                    PreservedCopies.append(ItemCopy);
+                }
+            }
+            RebuildBodyChildren(CopyParent, EditableCopies, PreservedCopies);
+            // Bug 449: pasted <section> nodes are not body nodes,
+            // so RebuildBodyChildren never sees them. Their copies
+            // go after the body, the same placement as pasting
+            // subsections into the document, so the candidate
+            // shows them where the apply will put them.
+            for (xmlNodePtr Section : LiveSections) {
+                xmlNodePtr SectionCopy = CopyNode(Section);
+                if (SectionCopy != nullptr) {
+                    xmlAddChild(CopyParent, SectionCopy);
+                }
+            }
+        }
+    }
+    // No aid comment is added for the view, and the write
+    // defaults are not applied: the view shows the model as it
+    // stands, including the live body folded in above.
+    return DocumentXmlText(Copy.XmlDocument(), false);
 }
 
 /**
@@ -6936,32 +7800,33 @@ static void ApplyStructuralPass(xmlDocPtr Document, bool& Skipped,
     }
 }
 
-bool DocDocument::ReadXml(const QString& Path, QString& Error)
+/**
+ * @brief The parse failure of the last read, with its line number (Bug 449).
+ *
+ * Shared by ReadXml and ReadXmlText: the last libxml2 error, as
+ * "Line N: message", or the plain fallback when there is none.
+ * @param Fallback The message when no error was recorded.
+ * @return The description.
+ */
+static QString ParseFailureError(const QString& Fallback)
 {
-    xmlInitParser();
-    xmlResetLastError();
-    QByteArray PathUtf8 = Utf8Bytes(Path);
-    xmlDocPtr Parsed = xmlReadFile(PathUtf8.constData(), nullptr,
-                                   XML_PARSE_NONET | XML_PARSE_NOERROR |
-                                   XML_PARSE_NOWARNING);
-    if (Parsed == nullptr) {
-        const xmlError* LastError = xmlGetLastError();
-        QString Text;
-        if (LastError != nullptr && LastError->message != nullptr) {
-            Text = TextFromXmlChars(
-                reinterpret_cast<const xmlChar*>(LastError->message)).trimmed();
-        }
-        if (LastError != nullptr && LastError->line > 0 && !Text.isEmpty()) {
-            Text = QStringLiteral("Line %1: %2").arg(LastError->line).arg(Text);
-        }
-        Error = Text.isEmpty()
-            ? QStringLiteral("The file could not be parsed as XML.") : Text;
-        return false;
+    const xmlError* LastError = xmlGetLastError();
+    QString Text;
+    if (LastError != nullptr && LastError->message != nullptr) {
+        Text = TextFromXmlChars(
+            reinterpret_cast<const xmlChar*>(LastError->message)).trimmed();
     }
+    if (LastError != nullptr && LastError->line > 0 && !Text.isEmpty()) {
+        Text = QStringLiteral("Line %1: %2").arg(LastError->line).arg(Text);
+    }
+    return Text.isEmpty() ? Fallback : Text;
+}
+
+bool DocDocument::ReadParsedDocument(xmlDocPtr Parsed, QString& Error)
+{
     xmlNodePtr Root = xmlDocGetRootElement(Parsed);
     if (Root == nullptr || !NodeNameEquals(Root, "rfc")) {
         Error = QStringLiteral("The file does not start with an <rfc> element.");
-        xmlFreeDoc(Parsed);
         return false;
     }
     // Bug 505: note whether the file already carries the
@@ -6989,6 +7854,48 @@ bool DocDocument::ReadXml(const QString& Path, QString& Error)
     ResetDocument(Parsed);
     HadSkippedContent = Skipped;
     SkippedDetails = Details;
+    return true;
+}
+
+bool DocDocument::ReadXml(const QString& Path, QString& Error)
+{
+    xmlInitParser();
+    xmlResetLastError();
+    QByteArray PathUtf8 = Utf8Bytes(Path);
+    xmlDocPtr Parsed = xmlReadFile(PathUtf8.constData(), nullptr,
+                                   XML_PARSE_NONET | XML_PARSE_NOERROR |
+                                   XML_PARSE_NOWARNING);
+    if (Parsed == nullptr) {
+        Error = ParseFailureError(
+            QStringLiteral("The file could not be parsed as XML."));
+        return false;
+    }
+    if (!ReadParsedDocument(Parsed, Error)) {
+        xmlFreeDoc(Parsed);
+        return false;
+    }
+    return true;
+}
+
+bool DocDocument::ReadXmlText(const QString& XmlText, QString& Error)
+{
+    xmlInitParser();
+    xmlResetLastError();
+    QByteArray XmlUtf8 = Utf8Bytes(XmlText);
+    xmlDocPtr Parsed = xmlReadMemory(XmlUtf8.constData(),
+                                     static_cast<int>(XmlUtf8.size()),
+                                     nullptr, nullptr,
+                                     XML_PARSE_NONET | XML_PARSE_NOERROR |
+                                     XML_PARSE_NOWARNING);
+    if (Parsed == nullptr) {
+        Error = ParseFailureError(
+            QStringLiteral("The text could not be parsed as XML."));
+        return false;
+    }
+    if (!ReadParsedDocument(Parsed, Error)) {
+        xmlFreeDoc(Parsed);
+        return false;
+    }
     return true;
 }
 
