@@ -2663,7 +2663,10 @@ static int CountGlyph(const QString& Text, QChar Glyph)
  * MarkerRun can stand for more than one element, because two
  * consecutive identical markers merge into one fragment; the
  * extra elements are written after the first, before any
- * stray text.)
+ * stray text. Bug 624: the same holds for a cross-reference,
+ * a relative reference, or an external link - the run is
+ * counted in whole displays, since those markers show real
+ * text rather than a single glyph.)
  * @param Events The events.
  * @param Pos The next event to read; advanced past the events used.
  * @param Parent The node gaining the children.
@@ -2821,12 +2824,39 @@ static void BuildNodeRuns(const QVector<DocEvent>& Events, int& Pos,
             // eref renders real text now, so it needs the same
             // stripping as an xref, or the display would save as
             // stray text beside the element.)
+            // Bug 624: one MarkerRun can stand for more than one
+            // element here too. Two consecutive identical markers
+            // carry identical formats, so Qt merges them into one
+            // fragment holding both displays, and the save sees
+            // one run for both (Bug 606 fixed the same merge for
+            // the glyph-only markers by counting glyphs; a
+            // cross-reference shows real text, so the run is
+            // counted in whole displays instead). Strip every
+            // display from the front of the run, then every display
+            // from the back: what is left between them is text
+            // typed into the markers, kept as ordinary text. A run
+            // holding no display at all - the display was edited
+            // away - still writes exactly one element, as before.
+            // A display typed in the middle of the run stays
+            // stray text, as before: only the displays at the ends
+            // are counted, so text the author typed is never
+            // mistaken for a marker - except at the very ends,
+            // where a typed display is indistinguishable from a
+            // second marker once merged, the same ambiguity Bug
+            // 606 accepts for a typed glyph.
             QString Shown = MarkerText(Event.Tag, DisplayNames);
             QString Kept = Event.Text;
-            if (!Shown.isEmpty() && Kept.startsWith(Shown)) {
+            int ShownCount = 0;
+            while (!Shown.isEmpty() && Kept.startsWith(Shown)) {
                 Kept.remove(0, Shown.length());
-            } else if (!Shown.isEmpty() && Kept.endsWith(Shown)) {
+                ++ShownCount;
+            }
+            while (!Shown.isEmpty() && Kept.endsWith(Shown)) {
                 Kept.chop(Shown.length());
+                ++ShownCount;
+            }
+            if (ShownCount > 1) {
+                ExtraCount = ShownCount - 1;
             }
             for (QChar Ch : Kept) {
                 if (Ch != EmptyItemGlyph) {

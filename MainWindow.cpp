@@ -1371,7 +1371,6 @@ MainWindow::MainWindow(QWidget* Parent)
     , _SettingsKeywordsEdit(nullptr)
     , _SettingsNoteGroup(nullptr)
     , _SettingsNoteNameEdit(nullptr)
-    , _SettingsNoteTitleEdit(nullptr)
     , _SettingsNoteBaseEdit(nullptr)
     , _SettingsNoteLangEdit(nullptr)
     , _SettingsNoteRemoveCheck(nullptr)
@@ -2447,7 +2446,7 @@ MainWindow::MainWindow(QWidget* Parent)
     _ReferenceAnchorEdit = new QLineEdit(ReferenceEntryPageWidget);
     _ReferenceAnchorEdit->setPlaceholderText(tr("Short identifier for citations"));
     _ReferenceAnchorEdit->setToolTip(tr("The anchor that cites this reference."));
-    connect(_ReferenceAnchorEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceEntryEdited);
+    connect(_ReferenceAnchorEdit, &QLineEdit::editingFinished, this, &MainWindow::OnReferenceAnchorEdited);
     _ReferenceTargetEdit = new QLineEdit(ReferenceEntryPageWidget);
     _ReferenceTargetEdit->setPlaceholderText(tr("Web address (URL) where the reference can be found"));
     _ReferenceTargetEdit->setToolTip(tr("The web address of the reference."));
@@ -2703,7 +2702,7 @@ MainWindow::MainWindow(QWidget* Parent)
     _ReferenceGroupAnchorEdit = new QLineEdit(ReferenceGroupEntryPageWidget);
     _ReferenceGroupAnchorEdit->setPlaceholderText(tr("Anchor that cites this reference group"));
     _ReferenceGroupAnchorEdit->setToolTip(tr("The anchor that cites this reference group."));
-    connect(_ReferenceGroupAnchorEdit, &QLineEdit::textEdited, this, &MainWindow::OnReferenceGroupEntryEdited);
+    connect(_ReferenceGroupAnchorEdit, &QLineEdit::editingFinished, this, &MainWindow::OnReferenceGroupAnchorEdited);
     _ReferenceGroupTargetEdit = new QLineEdit(ReferenceGroupEntryPageWidget);
     _ReferenceGroupTargetEdit->setPlaceholderText(tr("Web address (URL) where the reference group can be found"));
     _ReferenceGroupTargetEdit->setToolTip(tr("The web address of the reference group."));
@@ -3111,16 +3110,14 @@ MainWindow::MainWindow(QWidget* Parent)
         tr("Ask xml2rfc to drop this note when the draft becomes an RFC."));
     connect(_SettingsNoteRemoveCheck, &QCheckBox::toggled,
             this, &MainWindow::OnSettingsNoteRemoveChanged);
-    // The <note> attributes the author can set: the title, the
-    // base URI, and the language. The pn attribute is never
-    // offered. Each commits when editing finishes, and clearing
-    // a field removes the attribute. The name above stays the
-    // <name> child, edited with its own button.
-    _SettingsNoteTitleEdit = new QLineEdit(_SettingsNoteGroup);
-    _SettingsNoteTitleEdit->setPlaceholderText(tr("Title of the note"));
-    _SettingsNoteTitleEdit->setToolTip(tr("The note's title, shown above it."));
-    connect(_SettingsNoteTitleEdit, &QLineEdit::editingFinished,
-            this, &MainWindow::OnSettingsNoteTitleEdited);
+    // The <note> attributes the author can set: the base URI
+    // and the language. The pn attribute is never offered. Each
+    // commits when editing finishes, and clearing a field
+    // removes the attribute. The name above stays the <name>
+    // child, edited with its own button. Bug 627: the title
+    // attribute is deprecated (RFC 7991 section 2.33.2), so it
+    // has no field here; an existing title attribute is
+    // preserved untouched when the draft is saved.
     _SettingsNoteBaseEdit = new QLineEdit(_SettingsNoteGroup);
     _SettingsNoteBaseEdit->setPlaceholderText(tr("Base URI for relative references"));
     _SettingsNoteBaseEdit->setToolTip(tr("The base URI for relative references in this note."));
@@ -3251,8 +3248,6 @@ MainWindow::MainWindow(QWidget* Parent)
     NoteLayout->addWidget(new QLabel(tr("Name:"), _SettingsNoteGroup));
     NoteLayout->addWidget(SettingsNoteNameWidget);
     NoteLayout->addWidget(_SettingsNoteRemoveCheck);
-    NoteLayout->addWidget(new QLabel(tr("Title:"), _SettingsNoteGroup));
-    NoteLayout->addWidget(_SettingsNoteTitleEdit);
     NoteLayout->addWidget(new QLabel(tr("Xml:base:"), _SettingsNoteGroup));
     NoteLayout->addWidget(_SettingsNoteBaseEdit);
     NoteLayout->addWidget(new QLabel(tr("Xml:lang:"), _SettingsNoteGroup));
@@ -5846,6 +5841,16 @@ void MainWindow::OnBibliography()
         if (Editor != nullptr) {
             Editor->SelectedRange(SelectionStart, SelectionEnd);
         }
+        // Bug 621: with no selection the range above is (-1, -1),
+        // so the cursor position itself is captured here too. The
+        // rebuild below drops the live cursor to the start of the
+        // section, so without this the citation would land there
+        // instead of where the author was writing. (Bug 428 v2
+        // pattern: the same capture the other citation flows use.)
+        int CursorPosition = -1;
+        if (Editor != nullptr) {
+            CursorPosition = Editor->CursorPosition();
+        }
         // Which form the cross-reference takes: the forms
         // published RFCs use. Asked once, up front, so the
         // same form is used whether the reference is new or
@@ -5908,6 +5913,11 @@ void MainWindow::OnBibliography()
                 if (Moved) {
                     SetModified(true);
                     RebuildOutline();
+                    // Bug 621: the rebuild moved the cursor to the
+                    // start of the section; put it back before citing.
+                    if (Editor != nullptr) {
+                        Editor->SetCursorPosition(CursorPosition);
+                    }
                 }
                 CiteAtCursor(Clash);
                 SyncEditorToDocument();
@@ -7561,6 +7571,12 @@ void MainWindow::OnAbout()
            "Build 2026-12-05: edit the XML tab, validate, and reload (Bug 449)<br><br>"
            "Build 2026-12-05: remove the start/stop tag menu items (Bug 620)<br><br>"
            "Build 2026-12-05: application settings in Settings > Preferences (Bug 451)<br><br>"
+           "Build 2026-12-05: Bibliography clash path cites at the cursor (Bug 621)<br><br>"
+           "Build 2026-12-05: Duplicate-anchor check runs when editing finishes (Bug 622)<br><br>"
+           "Build 2026-12-05: Reference group anchor edit refuses duplicates (Bug 623)<br><br>"
+           "Build 2026-12-05: Identical xref/relref/eref markers save as separate nodes (Bug 624)<br><br>"
+           "Build 2026-12-05: FullDocumentXml comment corrected (Bug 625)<br><br>"
+           "Build 2026-12-05: Settings note Title field removed (Bug 627)<br><br>"
            "An editor for IETF Internet-Drafts in RFCXML (xml2rfc) format.<br><br>"
            "Project page: <a href=\"https://github.com/RiverExplorer/InternetDraftEditor\" "
            "style=\"color: #6EA8FE;\">"
@@ -8442,19 +8458,6 @@ void MainWindow::OnEditSettingsNoteName()
         return;
     }
     _SettingsNoteNameEdit->setText(DocDocument::ChildText(Note, "name"));
-    SetModified(true);
-}
-
-void MainWindow::OnSettingsNoteTitleEdited()
-{
-    QVector<xmlNodePtr> Notes = _Document.NoteNodes();
-    if (Notes.isEmpty()) {
-        return;
-    }
-    // An empty field removes the attribute.
-    DocDocument::SetNodeAttribute(
-        Notes.first(), "title",
-        _SettingsNoteTitleEdit->text().trimmed());
     SetModified(true);
 }
 
@@ -10317,7 +10320,6 @@ void MainWindow::FillDocumentSettingsForm()
     QSignalBlocker BlockWorkgroups(_SettingsWorkgroupsEdit);
     QSignalBlocker BlockKeywords(_SettingsKeywordsEdit);
     QSignalBlocker BlockNoteName(_SettingsNoteNameEdit);
-    QSignalBlocker BlockNoteTitle(_SettingsNoteTitleEdit);
     QSignalBlocker BlockNoteBase(_SettingsNoteBaseEdit);
     QSignalBlocker BlockNoteLang(_SettingsNoteLangEdit);
     QSignalBlocker BlockNoteRemove(_SettingsNoteRemoveCheck);
@@ -10433,8 +10435,6 @@ void MainWindow::FillDocumentSettingsForm()
         xmlNodePtr Note = Notes.first();
         _SettingsNoteNameEdit->setText(
             DocDocument::ChildText(Note, "name"));
-        _SettingsNoteTitleEdit->setText(
-            DocDocument::NodeAttribute(Note, "title"));
         _SettingsNoteBaseEdit->setText(
             DocDocument::NodeAttribute(Note, "xml:base"));
         _SettingsNoteLangEdit->setText(
@@ -12858,8 +12858,92 @@ void MainWindow::OnReferenceGroupEntryEdited()
     if (GroupEntry == nullptr) {
         return;
     }
+    // The anchor is committed by OnReferenceGroupAnchorEdited on
+    // editingFinished (Bug 623), not here: checking or writing
+    // it on every keystroke refused a longer anchor mid-typing
+    // whenever its exact prefix was an existing anchor. This
+    // function writes only the target and derivedAnchor, on every
+    // keystroke in those fields.
+    DocDocument::SetNodeAttribute(GroupEntry, "target",
+                                 _ReferenceGroupTargetEdit->text());
+    DocDocument::SetNodeAttribute(GroupEntry, "derivedAnchor",
+                                 _ReferenceGroupDerivedAnchorEdit->text());
+    QTreeWidgetItem* Current = _Outline->currentItem();
+    if (Current != nullptr) {
+        // The anchor field and the stored anchor are the same
+        // whenever this function runs: an anchor change is
+        // committed by OnReferenceGroupAnchorEdited when the anchor
+        // field loses focus, before any other field is edited.
+        QString Anchor = DocDocument::NodeAttribute(GroupEntry, "anchor");
+        QString Label = CitedLabelPrefix(Anchor) + Anchor;
+        Current->setText(0, Label.trimmed().isEmpty()
+            ? tr("(unnamed group)") : Label);
+    }
+    SetModified(true);
+}
+
+/**
+ * @brief Commits the reference group anchor when editing finishes (Bug 623).
+ *
+ * The duplicate-anchor check (Bug 604) was missing on this path:
+ * OnReferenceGroupEntryEdited wrote the group anchor on every
+ * keystroke with no check at all, so typing a group anchor that
+ * another reference already used was accepted silently and only
+ * surfaced at save time, when the save failed on the duplicate
+ * anchor. The check, the anchor write, and the cross-reference
+ * rename now run here, on editingFinished (Enter or focus loss),
+ * following the Bug 622 pattern for the entry anchor: the check
+ * must not run on every keystroke, or typing a longer group
+ * anchor whose exact prefix is an existing anchor would be
+ * refused mid-typing. Intermediate states are never checked or
+ * written. The refusal behaviour matches the entry path: on a
+ * genuine duplicate the old anchor is restored in the field, a
+ * warning names the provider, and nothing is written - no
+ * cross-reference is renamed. The check still runs on the trimmed
+ * anchor, only when the anchor actually changed, and only before
+ * the new anchor is written: the group being edited still
+ * provides its old anchor, so it cannot clash with itself. An
+ * empty new anchor is not refused (the existing behaviour);
+ * clearing the field removes the attribute, as before.
+ */
+void MainWindow::OnReferenceGroupAnchorEdited()
+{
+    xmlNodePtr GroupEntry =
+        FindReferenceGroupEntry(_ReferenceGroupPath, _ReferenceGroupEntryIndex);
+    if (GroupEntry == nullptr) {
+        return;
+    }
     QString OldAnchor = DocDocument::NodeAttribute(GroupEntry, "anchor");
     QString NewAnchor = _ReferenceGroupAnchorEdit->text();
+    if (OldAnchor == NewAnchor) {
+        // Nothing changed: editingFinished also fires on a plain
+        // focus loss, and that must not mark the document changed.
+        return;
+    }
+    if (OldAnchor.trimmed() != NewAnchor.trimmed() &&
+        !NewAnchor.trimmed().isEmpty()) {
+        // The anchor names the group, and it must be unique:
+        // two references with the same anchor cannot save. Refuse
+        // a duplicate before anything is written, so the document
+        // stays saveable and no cross-reference is renamed (Bug 604).
+        // This is the same check the Add Entry flow uses, so a manual
+        // entry and an included reference both count. It runs before
+        // the new anchor is written: the group being edited still
+        // provides its old anchor, so it cannot clash with itself.
+        QString Clash;
+        QString Provider;
+        if (FindProvidedAnchorClash(QStringList(NewAnchor.trimmed()),
+                                    Clash, Provider)) {
+            // setText emits neither textEdited nor editingFinished,
+            // so restoring the old anchor here does not re-enter
+            // this function.
+            _ReferenceGroupAnchorEdit->setText(OldAnchor);
+            QMessageBox::warning(this, tr("Edit Reference"),
+                tr("Cannot change the anchor: %1 already provides %2.")
+                    .arg(Provider, Clash));
+            return;
+        }
+    }
     DocDocument::SetNodeAttribute(GroupEntry, "anchor",
                                  _ReferenceGroupAnchorEdit->text());
     if (!OldAnchor.trimmed().isEmpty() && !NewAnchor.trimmed().isEmpty() &&
@@ -12871,10 +12955,6 @@ void MainWindow::OnReferenceGroupEntryEdited()
                                        OldAnchor.trimmed(),
                                        NewAnchor.trimmed());
     }
-    DocDocument::SetNodeAttribute(GroupEntry, "target",
-                                 _ReferenceGroupTargetEdit->text());
-    DocDocument::SetNodeAttribute(GroupEntry, "derivedAnchor",
-                                 _ReferenceGroupDerivedAnchorEdit->text());
     QTreeWidgetItem* Current = _Outline->currentItem();
     if (Current != nullptr) {
         QString Label = CitedLabelPrefix(NewAnchor) + NewAnchor;
@@ -13487,8 +13567,66 @@ void MainWindow::OnReferenceEntryEdited()
     if (Entry == nullptr) {
         return;
     }
+    // The anchor is committed by OnReferenceAnchorEdited on
+    // editingFinished (Bug 622), not here: checking or writing
+    // it on every keystroke refused a longer anchor mid-typing
+    // whenever its exact prefix was an existing anchor. This
+    // function writes only the target, title, and date, on every
+    // keystroke in those fields.
+    DocDocument::SetNodeAttribute(Entry, "target", _ReferenceTargetEdit->text());
+    SetReferenceTitle(Entry, _ReferenceTitleEdit->text());
+    SetReferenceDatePart(Entry, "day", _ReferenceDateDayEdit->text());
+    SetReferenceDatePart(Entry, "month", _ReferenceDateMonthEdit->text());
+    SetReferenceDatePart(Entry, "year", _ReferenceDateYearEdit->text());
+    QTreeWidgetItem* Current = _Outline->currentItem();
+    if (Current != nullptr) {
+        // The anchor field and the stored anchor are the same
+        // whenever this function runs: an anchor change is
+        // committed by OnReferenceAnchorEdited when the anchor
+        // field loses focus, before any other field is edited.
+        QString Label = DocDocument::ReferenceLabel(
+            Entry, DisplayNameForAnchor(
+                       _Document,
+                       DocDocument::NodeAttribute(Entry, "anchor")));
+        Current->setText(0, Label.isEmpty() ? tr("(untitled)") : Label);
+    }
+    SetModified(true);
+}
+
+/**
+ * @brief Commits the reference anchor when editing finishes (Bug 622).
+ *
+ * The duplicate-anchor check (Bug 604) used to run on every
+ * keystroke, because the anchor field was connected to textEdited:
+ * typing a longer anchor whose exact prefix is an existing anchor
+ * was refused mid-typing - "RFC793" exists, so "RFC7930" could
+ * never be typed, because the intermediate "RFC793" state clashed.
+ * The check, the anchor write, and the cross-reference rename now
+ * run here, on editingFinished (Enter or focus loss), so
+ * intermediate states are never checked or written. The refusal
+ * behaviour is unchanged at that point: on a genuine duplicate the
+ * old anchor is restored in the field, a warning names the
+ * provider, and nothing is written - no cross-reference is
+ * renamed. The check still runs on the trimmed anchor, only when
+ * the anchor actually changed, and only before the new anchor is
+ * written: the entry being edited still provides its old anchor,
+ * so it cannot clash with itself. An empty new anchor is not
+ * refused (the existing behaviour); clearing the field removes
+ * the attribute, as before.
+ */
+void MainWindow::OnReferenceAnchorEdited()
+{
+    xmlNodePtr Entry = ShownReferenceEntry();
+    if (Entry == nullptr) {
+        return;
+    }
     QString OldAnchor = DocDocument::NodeAttribute(Entry, "anchor");
     QString NewAnchor = _ReferenceAnchorEdit->text();
+    if (OldAnchor == NewAnchor) {
+        // Nothing changed: editingFinished also fires on a plain
+        // focus loss, and that must not mark the document changed.
+        return;
+    }
     if (OldAnchor.trimmed() != NewAnchor.trimmed() &&
         !NewAnchor.trimmed().isEmpty()) {
         // The anchor names the reference, and it must be unique:
@@ -13503,8 +13641,9 @@ void MainWindow::OnReferenceEntryEdited()
         QString Provider;
         if (FindProvidedAnchorClash(QStringList(NewAnchor.trimmed()),
                                     Clash, Provider)) {
-            // setText does not emit textEdited, so restoring the
-            // old anchor here does not re-enter this function.
+            // setText emits neither textEdited nor editingFinished,
+            // so restoring the old anchor here does not re-enter
+            // this function.
             _ReferenceAnchorEdit->setText(OldAnchor);
             QMessageBox::warning(this, tr("Edit Reference"),
                 tr("Cannot change the anchor: %1 already provides %2.")
@@ -13522,11 +13661,6 @@ void MainWindow::OnReferenceEntryEdited()
                                        OldAnchor.trimmed(),
                                        NewAnchor.trimmed());
     }
-    DocDocument::SetNodeAttribute(Entry, "target", _ReferenceTargetEdit->text());
-    SetReferenceTitle(Entry, _ReferenceTitleEdit->text());
-    SetReferenceDatePart(Entry, "day", _ReferenceDateDayEdit->text());
-    SetReferenceDatePart(Entry, "month", _ReferenceDateMonthEdit->text());
-    SetReferenceDatePart(Entry, "year", _ReferenceDateYearEdit->text());
     QTreeWidgetItem* Current = _Outline->currentItem();
     if (Current != nullptr) {
         QString Label = DocDocument::ReferenceLabel(

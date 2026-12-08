@@ -912,6 +912,12 @@ void StartWizard::accept()
             // already does. The old file is never written: the
             // file path below is built from the new draft name.
             _Document = _NewVersionDocument;
+            // Bug 436: a published source draft carries its
+            // published marker into the new version unless it
+            // is stripped here. The new version is unpublished
+            // until it is published in its own right, so the
+            // marker must not survive the copy.
+            _Document.RemovePublishedMarker();
             _Document.SetDocName(DocName);
             // The title and first author from the wizard pages
             // apply only when changed, so loaded detail is never

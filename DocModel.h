@@ -1235,9 +1235,10 @@ public:
      * preserved nodes replace the stored body of Parent in the
      * copy, so the full view shows the current section's
      * unapplied edits the same way the per-section XML tab does:
-     * the text pane is read live, and the model copy is one
-     * keystroke behind it until the owner syncs. The live nodes
-     * are borrowed and copied, never adopted or freed. No aid
+     * the nodes are built from the text pane as it stands
+     * right now, so the full view shows the XML as it is in
+     * the editor right now. The live nodes are borrowed and
+     * copied, never adopted or freed. No aid
      * comment is added for the view: one already in the file
      * shows as stored, and none is invented. The write defaults
      * are not applied either: the view shows the model as it

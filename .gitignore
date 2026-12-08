@@ -1,9 +1,63 @@
-draft-royer-*
-*.zip
-build
-.qtcreator
-NotInGithub
+# InternetDraftsEditor — files Git should never track.
+#
+# The setup.exe does NOT go in the repo. It goes to GitHub as a Release
+# asset (pre-release, v1.1.0): Releases -> Draft a new release -> tag
+# v1.1.0 -> upload InternetDraftsEditor-1.1.0-setup.exe. A binary committed
+# to git stays in the history forever and bloats every clone.
+#
+# Put this file in the repo root, next to InternetDraftsEditor.pro
+# (D:\DocEditor\.gitignore). Then `git status` should show only source,
+# docs, and the files listed under "deliberately tracked" below.
+
+# --- Build output ---
+# Qt Creator shadow-builds under build/ (e.g.
+# build/Desktop_Qt_6_12_0_llvm_mingw_64_bit_Release/release/moc_*.cpp).
+/build/
+/release/
+/debug/
+
+# --- Deploy / installer output ---
+# windeployqt + copy-to-deploy.ps1 (see InternetDraftsEditor.pro,
+# QMAKE_POST_LINK) fill deploy/ with the exe plus the Qt DLLs and
+# plugins. The Inno Setup script packages deploy/ and writes the
+# setup exe into this folder (OutputDir D:\DocEditor).
+/deploy/
 *.exe
-:
-deploy
-WebVideos
+
+# --- Qt / compiler generated files ---
+*.o
+*.obj
+moc_*.cpp
+moc_*.h
+ui_*.h
+qrc_*.cpp
+Makefile
+Makefile.*
+*.pro.user
+*.pro.user.*
+.qmake.stash
+*.pdb
+*.ilk
+*.exp
+
+# --- xml2rfc's debug log (Bug 539) ---
+# xml2rfc's debug.py writes tracker.log as a syslog fallback on
+# Windows; the editor deletes it after Run. Never commit it.
+tracker.log
+
+# --- Editor / OS leftovers ---
+.vs/
+.DS_Store
+*.orig
+*.rej
+*~
+
+# --- Deliberately TRACKED — do not add ignores for these ---
+# lib/ and include/ hold the prebuilt libxml2 static library and
+# headers, moved into the tree for GitHub (see InternetDraftsEditor.pro).
+# That is why there is no *.lib / *.a / *.dll rule above: a blanket
+# rule would exclude the libxml2 library a fresh clone needs to build.
+# Likewise *.zip is not ignored, and .gitattributes (line endings)
+# and this file are tracked.
+NotInGithub
+videos

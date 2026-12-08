@@ -610,8 +610,22 @@ private slots:
 
     /**
      * @brief Writes the edited reference group fields into the document.
+     *
+     * The anchor is not written here: it is committed by
+     * OnReferenceGroupAnchorEdited on editingFinished (Bug 623),
+     * so a longer anchor is never refused mid-typing.
      */
     void OnReferenceGroupEntryEdited();
+
+    /**
+     * @brief Commits the reference group anchor when editing finishes (Bug 623).
+     *
+     * The anchor is not written by OnReferenceGroupEntryEdited: checking
+     * it on every keystroke refused a longer anchor mid-typing
+     * whenever its exact prefix was an existing anchor, and this
+     * path had no duplicate check at all before Bug 623.
+     */
+    void OnReferenceGroupAnchorEdited();
 
     /**
      * @brief Fills the reference group form with the shown group.
@@ -625,6 +639,15 @@ private slots:
      * hold formatted text and are edited in the inline pop-up.
      */
     void OnReferenceEntryEdited();
+
+    /**
+     * @brief Commits the reference anchor when editing finishes (Bug 622).
+     *
+     * The anchor is not written by OnReferenceEntryEdited: checking
+     * it on every keystroke refused a longer anchor mid-typing
+     * whenever its exact prefix was an existing anchor.
+     */
+    void OnReferenceAnchorEdited();
 
     /**
      * @brief Opens the inline editor for the shown entry's
@@ -1058,12 +1081,6 @@ private slots:
      * the plain text and the pop-up edits the runs.
      */
     void OnEditSettingsNoteName();
-
-    /**
-     * @brief Writes the note's title attribute into the
-     *        document; empty removes it.
-     */
-    void OnSettingsNoteTitleEdited();
 
     /**
      * @brief Writes the note's xml:base attribute into the
@@ -2290,7 +2307,6 @@ private:
     QPlainTextEdit* _SettingsKeywordsEdit;
     QGroupBox* _SettingsNoteGroup;
     QLineEdit* _SettingsNoteNameEdit;
-    QLineEdit* _SettingsNoteTitleEdit;
     QLineEdit* _SettingsNoteBaseEdit;
     QLineEdit* _SettingsNoteLangEdit;
     QCheckBox* _SettingsNoteRemoveCheck;
